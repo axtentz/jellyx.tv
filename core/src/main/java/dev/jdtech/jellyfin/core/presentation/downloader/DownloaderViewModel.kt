@@ -78,9 +78,11 @@ class DownloaderViewModel @Inject constructor(private val downloader: Downloader
 
     private fun deleteDownload(item: JellyxItem) {
         viewModelScope.launch {
+            val localSource =
+                item.sources.firstOrNull { it.type == JellyxSourceType.LOCAL } ?: return@launch
             downloader.deleteItem(
                 item = item,
-                source = item.sources.first { it.type == JellyxSourceType.LOCAL },
+                source = localSource,
             )
             eventsChannel.send(DownloaderEvent.Deleted)
         }

@@ -41,7 +41,7 @@ fun BaseItemDto.toJellyxSeason(jellyfinRepository: JellyfinRepository): JellyxSe
         indexNumber = indexNumber ?: 0,
         sources = emptyList(),
         episodes = emptyList(),
-        seriesId = seriesId!!,
+        seriesId = seriesId ?: id,
         seriesName = seriesName.orEmpty(),
         images = toJellyxImages(jellyfinRepository),
     )

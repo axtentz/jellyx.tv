@@ -27,6 +27,10 @@ class TvVoiceIntentParserTest {
             TvVoiceIntentParser.cleanVoiceQuery("pon Dune en jellyx tv"),
         )
         assertEquals(
+            "One Piece",
+            TvVoiceIntentParser.cleanVoiceQuery("busca One Piece en jellyxtv"),
+        )
+        assertEquals(
             "Vision Quest",
             TvVoiceIntentParser.cleanVoiceQuery("Vision Quest"),
         )
@@ -107,6 +111,42 @@ class TvVoiceIntentParserTest {
                 pathSegments = listOf("show", "5678"),
                 uriQueryParams = emptyMap(),
                 extras = emptyMap(),
+            ),
+        )
+
+        assertEquals(
+            TvIncomingCommand.OpenItem(kind = "movie", itemId = "9999", startPlayback = true),
+            TvVoiceIntentParser.parseRaw(
+                action = Intent.ACTION_VIEW,
+                scheme = "jellyx",
+                host = "item",
+                pathSegments = listOf("movie", "9999"),
+                uriQueryParams = emptyMap(),
+                extras = mapOf("android.intent.extra.START_PLAYBACK" to "true"),
+            ),
+        )
+
+        assertEquals(
+            TvIncomingCommand.VoiceSearch(query = "Inception", autoPlayFirst = false),
+            TvVoiceIntentParser.parseRaw(
+                action = TvVoiceIntentParser.ACTION_VOICE_SEARCH_RESULTS,
+                scheme = null,
+                host = null,
+                pathSegments = emptyList(),
+                uriQueryParams = emptyMap(),
+                extras = mapOf(SearchManager.QUERY to "Inception"),
+            ),
+        )
+
+        assertEquals(
+            TvIncomingCommand.VoiceSearch(query = "Interstellar", autoPlayFirst = false),
+            TvVoiceIntentParser.parseRaw(
+                action = TvVoiceIntentParser.ACTION_VOICE_SEARCH_HANDS_FREE,
+                scheme = null,
+                host = null,
+                pathSegments = emptyList(),
+                uriQueryParams = emptyMap(),
+                extras = mapOf(SearchManager.QUERY to "Interstellar"),
             ),
         )
 

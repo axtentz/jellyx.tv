@@ -49,9 +49,10 @@ fun VideoPlayerSeeker(
         }
     var scrubPreviewProgress by remember { mutableStateOf<Float?>(null) }
 
+    val previewProgress = scrubPreviewProgress
     val displayedProgress =
-        if (scrubPreviewProgress != null && durationMs > 0L) {
-            (durationMs * scrubPreviewProgress!!.coerceIn(0f, 1f)).toLong().milliseconds
+        if (previewProgress != null && durationMs > 0L) {
+            (durationMs * previewProgress.coerceIn(0f, 1f)).toLong().milliseconds
         } else {
             contentProgress.coerceAtLeast(Duration.ZERO)
         }

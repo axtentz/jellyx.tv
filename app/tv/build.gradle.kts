@@ -22,6 +22,7 @@ android {
         versionCode = Versions.APP_CODE
         versionName = Versions.APP_NAME
         resValue("string", "search_suggest_authority", "tv.jellyx.app.tv.search")
+        resValue("string", "tv_app_package_id", "tv.jellyx.app.tv")
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -32,6 +33,7 @@ android {
         named("debug") {
             applicationIdSuffix = ".debug"
             resValue("string", "search_suggest_authority", "tv.jellyx.app.tv.debug.search")
+            resValue("string", "tv_app_package_id", "tv.jellyx.app.tv.debug")
         }
         named("release") {
             isMinifyEnabled = true
@@ -45,6 +47,7 @@ android {
             initWith(getByName("release"))
             applicationIdSuffix = ".staging"
             resValue("string", "search_suggest_authority", "tv.jellyx.app.tv.staging.search")
+            resValue("string", "tv_app_package_id", "tv.jellyx.app.tv.staging")
         }
     }
 
@@ -59,11 +62,10 @@ android {
     buildFeatures {
         buildConfig = true
         compose = true
+        resValues = true
     }
 
     packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }
-
-    buildFeatures { resValues = true }
 
     dependenciesInfo {
         // Disables dependency metadata when building APKs.

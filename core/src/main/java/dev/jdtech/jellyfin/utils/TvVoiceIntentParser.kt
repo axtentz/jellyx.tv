@@ -5,7 +5,11 @@ import android.content.Intent
 import android.provider.MediaStore
 
 sealed interface TvIncomingCommand {
-    data class OpenItem(val kind: String, val itemId: String) : TvIncomingCommand
+    data class OpenItem(
+        val kind: String,
+        val itemId: String,
+        val startPlayback: Boolean = false,
+    ) : TvIncomingCommand
 
     data class VoiceSearch(val query: String, val autoPlayFirst: Boolean = false) : TvIncomingCommand
 
@@ -37,8 +41,9 @@ object TvVoiceIntentParser {
             "text",
             "keyword",
             Intent.EXTRA_TEXT,
-            "amazon.intent.extra.DATA_EXTRA_NAME",
         )
+
+    private const val EXTRA_START_PLAYBACK = "android.intent.extra.START_PLAYBACK"
 
     private val URI_QUERY_KEYS = listOf("q", "query", "search", "text")
 
@@ -58,7 +63,7 @@ object TvVoiceIntentParser {
     private val TRAILING_APP_CLAUSE_REGEX =
         Regex(
             pattern =
-                "\\s+(?:en\\s+jellyx\\.tv|en\\s+jellyx\\s+tv|en\\s+jelly\\s+x|en\\s+jellyx|on\\s+jellyx\\.tv|on\\s+jellyx\\s+tv|on\\s+jelly\\s+x|on\\s+jellyx|in\\s+jellyx\\.tv|in\\s+jellyx\\s+tv|in\\s+jellyx|de\\s+jellyx\\.tv|de\\s+jellyx)[.?!,\\s]*$",
+                "\\s+(?:en|on|in|de)\\s+(?:jellyx\\.tv|jellyx\\s+tv|jelly\\s+x|jellyxtv|jellyx)[.?!,\\s]*$",
             option = RegexOption.IGNORE_CASE,
         )
 
@@ -92,8 +97,14 @@ object TvVoiceIntentParser {
         if (scheme == "jellyx" && host == "item") {
             val kind = pathSegments.getOrNull(0)?.takeIf { it.isNotBlank() }
             val itemId = pathSegments.getOrNull(1)?.takeIf { it.isNotBlank() }
+            val startPlayback =
+                extras[EXTRA_START_PLAYBACK]?.equals("true", ignoreCase = true) == true
             return if (kind != null && itemId != null) {
-                TvIncomingCommand.OpenItem(kind = kind, itemId = itemId)
+                TvIncomingCommand.OpenItem(
+                    kind = kind,
+                    itemId = itemId,
+                    startPlayback = startPlayback,
+                )
             } else {
                 null
             }
@@ -153,7 +164,14 @@ object TvVoiceIntentParser {
                     for (key in bundle.keySet()) {
                         val value =
                             runCatching {
-                                bundle.getString(key) ?: bundle.getCharSequence(key)?.toString()
+                                bundle.getString(key)
+                                    ?: bundle.getCharSequence(key)?.toString()
+                                    ?: if (key == EXTRA_START_PLAYBACK) {
+                                        @Suppress("DEPRECATION")
+                                        (bundle.get(key) as? Boolean)?.toString()
+                                    } else {
+                                        null
+                                    }
                             }.getOrNull()
                         if (value != null) {
                             put(key, value)

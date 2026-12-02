@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -30,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import dev.jdtech.jellyfin.ExternalSearchRequest
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,14 +80,18 @@ fun MainScreen(
     navigateToMovie: (itemId: UUID) -> Unit,
     navigateToShow: (itemId: UUID) -> Unit,
     navigateToPlayer: (itemId: UUID, itemKind: BaseItemKind) -> Unit,
-    externalSearchQuery: String? = null,
-    externalSearchNonce: Long = 0L,
+    externalSearchState: State<ExternalSearchRequest?> = remember { mutableStateOf(null) },
     onExternalSearchConsumed: () -> Unit = {},
+    returnHomeNonceState: State<Long> = remember { mutableLongStateOf(0L) },
+    onReturnHomeConsumed: () -> Unit = {},
     mainViewModel: MainViewModel = hiltViewModel(),
 ) {
     val delegatedUiState by mainViewModel.uiState.collectAsState()
 
     LaunchedEffect(true) { mainViewModel.loadServerAndUser() }
+
+    val externalSearch = externalSearchState.value
+    val returnHomeNonce = returnHomeNonceState.value
 
     MainScreenLayout(
         uiState = delegatedUiState,
@@ -94,9 +100,12 @@ fun MainScreen(
         navigateToMovie = navigateToMovie,
         navigateToShow = navigateToShow,
         navigateToPlayer = navigateToPlayer,
-        externalSearchQuery = externalSearchQuery,
-        externalSearchNonce = externalSearchNonce,
+        externalSearchQuery = externalSearch?.query,
+        externalSearchAutoPlay = externalSearch?.autoPlayFirst == true,
+        externalSearchNonce = externalSearch?.nonce ?: 0L,
         onExternalSearchConsumed = onExternalSearchConsumed,
+        returnHomeNonce = returnHomeNonce,
+        onReturnHomeConsumed = onReturnHomeConsumed,
     )
 }
 
@@ -117,8 +126,11 @@ private fun MainScreenLayout(
     navigateToShow: (itemId: UUID) -> Unit,
     navigateToPlayer: (itemId: UUID, itemKind: BaseItemKind) -> Unit,
     externalSearchQuery: String? = null,
+    externalSearchAutoPlay: Boolean = false,
     externalSearchNonce: Long = 0L,
     onExternalSearchConsumed: () -> Unit = {},
+    returnHomeNonce: Long = 0L,
+    onReturnHomeConsumed: () -> Unit = {},
 ) {
     var focusedTabIndex by rememberSaveable { mutableIntStateOf(1) }
     var activeTabIndex by rememberSaveable { mutableIntStateOf(focusedTabIndex) }
@@ -127,6 +139,7 @@ private fun MainScreenLayout(
     var isLoading by remember { mutableStateOf(false) }
     var prefilledSearchQuery by rememberSaveable { mutableStateOf<String?>(null) }
     var prefilledSearchIsPlatform by rememberSaveable { mutableStateOf(true) }
+    var prefilledSearchAutoPlay by rememberSaveable { mutableStateOf(false) }
     var prefilledSearchNonce by rememberSaveable { mutableLongStateOf(0L) }
 
     LaunchedEffect(externalSearchNonce) {
@@ -134,10 +147,19 @@ private fun MainScreenLayout(
             tabBeforeSearch = 1
             prefilledSearchQuery = externalSearchQuery.orEmpty()
             prefilledSearchIsPlatform = false
+            prefilledSearchAutoPlay = externalSearchAutoPlay
             prefilledSearchNonce = externalSearchNonce
             focusedTabIndex = 0
             activeTabIndex = 0
             onExternalSearchConsumed()
+        }
+    }
+
+    LaunchedEffect(returnHomeNonce) {
+        if (returnHomeNonce > 0L) {
+            focusedTabIndex = 1
+            activeTabIndex = 1
+            onReturnHomeConsumed()
         }
     }
 
@@ -255,6 +277,7 @@ private fun MainScreenLayout(
                             tabBeforeSearch = if (activeTabIndex != 0) activeTabIndex else 1
                             prefilledSearchQuery = platform.searchQuery
                             prefilledSearchIsPlatform = true
+                            prefilledSearchAutoPlay = false
                             prefilledSearchNonce = System.nanoTime()
                             focusedTabIndex = 0
                             activeTabIndex = 0
@@ -305,12 +328,15 @@ private fun MainScreenLayout(
                 SearchScreen(
                     navigateToMovie = navigateToMovie,
                     navigateToShow = navigateToShow,
+                    navigateToPlayer = navigateToPlayer,
                     isLoading = { isLoading = it },
                     prefilledQuery = prefilledSearchQuery,
                     prefilledIsPlatform = prefilledSearchIsPlatform,
+                    prefilledAutoPlayFirst = prefilledSearchAutoPlay,
                     prefilledQueryNonce = prefilledSearchNonce,
                     onPrefilledQueryConsumed = {
                         prefilledSearchQuery = null
+                        prefilledSearchAutoPlay = false
                         prefilledSearchNonce = 0L
                     },
                 )

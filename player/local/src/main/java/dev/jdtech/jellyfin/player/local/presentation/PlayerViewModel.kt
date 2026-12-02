@@ -3,7 +3,9 @@ package dev.jdtech.jellyfin.player.local.presentation
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.widget.Toast
+import java.io.File
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,6 +21,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -29,6 +32,7 @@ import dev.jdtech.jellyfin.models.JellyxEpisode
 import dev.jdtech.jellyfin.models.JellyxItem
 import dev.jdtech.jellyfin.models.JellyxSegment
 import dev.jdtech.jellyfin.models.JellyxSegmentType
+import dev.jdtech.jellyfin.models.PlaybackBlockedException
 import dev.jdtech.jellyfin.player.core.domain.models.PlayerChapter
 import dev.jdtech.jellyfin.player.core.domain.models.PlayerItem
 import dev.jdtech.jellyfin.player.core.domain.models.Trickplay
@@ -49,6 +53,7 @@ import dev.jdtech.jellyfin.settings.domain.Constants
 import java.util.UUID
 import javax.inject.Inject
 import kotlin.math.ceil
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
@@ -59,6 +64,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jellyfin.sdk.model.api.BaseItemKind
@@ -110,6 +116,7 @@ internal constructor(
     private var mpvDirectReason: String? = null
     private var mpvFallbackReason: String? = null
     private var bufferingWatchdogJob: Job? = null
+    private var initializeJob: Job? = null
     private var transitionJob: Job? = null
     private var errorRecoveryJob: Job? = null
     private var neighborsLoadedForItemId: UUID? = null
@@ -177,6 +184,8 @@ internal constructor(
     var playWhenReady = true
     private var currentMediaItemIndex = savedStateHandle["mediaItemIndex"] ?: 0
     private var playbackPosition: Long = savedStateHandle["position"] ?: 0
+    private var lastKnownPlaybackPositionMs: Long =
+        savedStateHandle.get<Long>("position")?.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
     private var currentMediaItemSegments: List<JellyxSegment> = emptyList()
 
     // Segments preferences
@@ -228,15 +237,26 @@ internal constructor(
             val playerBackend = appPreferences.getValue(appPreferences.playerBackend)
             player =
                 when (playerBackend) {
-                    "exoplayer" -> buildExoPlayer(audioAttributes)
-                    "mpv" -> buildMpvPlayer(audioAttributes)
-
-                    else -> throw RuntimeException("$playerBackend is not a valid player backend")
+                    "mpv" ->
+                        runCatching { buildMpvPlayer(audioAttributes) }
+                            .getOrElse { error ->
+                                Timber.e(error, "Failed to initialize MPVPlayer; falling back to ExoPlayer")
+                                buildExoPlayer(audioAttributes)
+                            }
+                    else -> buildExoPlayer(audioAttributes)
                 }
         }
 
+        sessionEventManager.setPlayerForeground(true)
         sessionEventManager.startListening()
-        viewModelScope.launch { runCatching { repository.postCapabilities() } }
+        viewModelScope.launch {
+            runCatching { repository.postCapabilities() }
+                .onFailure {
+                    if (sessionEventManager.isUnauthorizedError(it)) {
+                        sessionEventManager.handleUnauthorizedError(it)
+                    }
+                }
+        }
         viewModelScope.launch {
             sessionEventManager.events.collect { event -> handleSessionAlertEvent(event) }
         }
@@ -371,7 +391,6 @@ internal constructor(
         } else {
             activePlaybackSpeed = playbackSpeed
         }
-        var switchedPlayer = false
         if (
             decision == PlayerEngineDecision.MPV_LIVE_TV ||
                 decision == PlayerEngineDecision.MPV_ASS_SUBTITLES
@@ -382,29 +401,38 @@ internal constructor(
             hasFailedOverToMpv = false
             val currentMpv = player as? MPVPlayer
             if (currentMpv == null || currentMpv.liveTvMode != desiredLiveTvMode) {
-                runCatching {
-                    player.removeListener(this)
-                    player.stop()
-                    player.release()
+                val previousPlayer = player
+                val nextMpv =
+                    runCatching { buildMpvPlayer(isLiveTvMode = desiredLiveTvMode) }
+                        .onFailure { Timber.e(it, "Failed to switch to MPVPlayer; keeping current player") }
+                        .getOrNull()
+                if (nextMpv != null) {
+                    player = nextMpv
+                    appliedSessionTrackKey = null
+                    player.addListener(this)
+                    eventsChannel.trySend(PlayerEvents.PlayerSwitched(nextMpv))
+                    runCatching {
+                        previousPlayer.removeListener(this)
+                        previousPlayer.stop()
+                        previousPlayer.release()
+                    }
                 }
-                player = buildMpvPlayer(isLiveTvMode = desiredLiveTvMode)
-                appliedSessionTrackKey = null
-                player.addListener(this)
-                switchedPlayer = true
             }
         } else if (decision == PlayerEngineDecision.EXOPLAYER) {
             if (player is MPVPlayer && !hasFailedOverToMpv && mpvDirectReason != null) {
-                runCatching {
-                    player.removeListener(this)
-                    player.stop()
-                    player.release()
-                }
-                player = buildExoPlayer()
+                val previousPlayer = player
+                val nextExo = buildExoPlayer()
+                player = nextExo
                 mpvDirectReason = null
                 mpvFallbackReason = null
                 appliedSessionTrackKey = null
                 player.addListener(this)
-                switchedPlayer = true
+                eventsChannel.trySend(PlayerEvents.PlayerSwitched(nextExo))
+                runCatching {
+                    previousPlayer.removeListener(this)
+                    previousPlayer.stop()
+                    previousPlayer.release()
+                }
             } else if (player is ExoPlayer) {
                 mpvDirectReason = null
             }
@@ -414,9 +442,6 @@ internal constructor(
             player.setPlaybackSpeed(activePlaybackSpeed)
         } else if (startItem.isLiveTv && player.playbackParameters.speed != 1f) {
             player.setPlaybackSpeed(1f)
-        }
-        if (switchedPlayer) {
-            eventsChannel.trySend(PlayerEvents.PlayerSwitched(player))
         }
     }
 
@@ -446,18 +471,17 @@ internal constructor(
     }
 
     private fun enforceConcurrentBlock(header: String, text: String) {
+        Timber.w("Enforcing concurrent/session block: header=%s", header)
         isBlockedByConcurrentLimit = true
+        playWhenReady = false
+        initializeJob?.cancel()
         bufferingWatchdogJob?.cancel()
         transitionJob?.cancel()
         errorRecoveryJob?.cancel()
         liveReconnectJob?.cancel()
         runCatching { player.pause() }
         runCatching { player.stop() }
-        runCatching {
-            if (player::class.java.name != "dev.jdtech.jellyfin.player.local.mpv.MPVPlayer") {
-                player.clearMediaItems()
-            }
-        }
+        runCatching { player.clearMediaItems() }
         _uiState.update { current ->
             current.copy(
                 isPlaybackBlockedByLimit = true,
@@ -482,21 +506,68 @@ internal constructor(
         }
     }
 
-    fun initializePlayer(itemId: UUID, itemKind: String, startFromBeginning: Boolean) {
-        if (isBlockedByConcurrentLimit) {
-            eventsChannel.trySend(PlayerEvents.NavigateBack)
-            return
+    internal fun isLocalPlaybackUri(uri: String): Boolean {
+        return uri.startsWith("/") ||
+            uri.startsWith("file://", ignoreCase = true) ||
+            uri.startsWith("content://", ignoreCase = true)
+    }
+
+    private fun redactStreamUri(uriStr: String): String {
+        if (uriStr.isBlank()) return "empty"
+        if (isLocalPlaybackUri(uriStr)) {
+            return "local:${uriStr.substringAfterLast('/')}"
         }
+        return runCatching {
+            val parsed = java.net.URI(uriStr)
+            val scheme = parsed.scheme ?: "unknown"
+            val host = parsed.host ?: "unknown"
+            val ext =
+                parsed.path
+                    ?.substringAfterLast('/', "")
+                    ?.substringAfterLast('.', "")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "none"
+            "$scheme://$host/...ext=$ext"
+        }.getOrElse { "remote:invalid_uri" }
+    }
+
+    private fun findInvalidResponseCodeException(
+        error: Throwable?
+    ): HttpDataSource.InvalidResponseCodeException? {
+        var current: Throwable? = error
+        val visited = mutableSetOf<Throwable>()
+        while (current != null && visited.add(current)) {
+            if (current is HttpDataSource.InvalidResponseCodeException) {
+                return current
+            }
+            current = current.cause
+        }
+        return null
+    }
+
+    fun initializePlayer(itemId: UUID, itemKind: String, startFromBeginning: Boolean) {
+        if (isBlockedByConcurrentLimit) return
+        Timber.i(
+            "initializePlayer start: itemId=%s, kind=%s, startFromBeginning=%b, backendPref=%s",
+            itemId,
+            itemKind,
+            startFromBeginning,
+            appPreferences.getValue(appPreferences.playerBackend),
+        )
         lastLiveEpgRefreshMs = 0L
+        initializeJob?.cancel()
         transitionJob?.cancel()
         bufferingWatchdogJob?.cancel()
         errorRecoveryJob?.cancel()
         neighborsLoadedForItemId = null
         retriedSourceRefreshItemIds.clear()
+        lastKnownPlaybackPositionMs = 0L
         player.removeListener(this)
         player.addListener(this)
 
-        viewModelScope.launch {
+        initializeJob =
+            viewModelScope.launch {
+            if (isBlockedByConcurrentLimit) return@launch
             val startItem =
                 try {
                     playlistManager.getInitialItem(
@@ -505,24 +576,59 @@ internal constructor(
                         mediaSourceIndex = null,
                         startFromBeginning = startFromBeginning,
                     )
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    Timber.e(e)
-                    Toast.makeText(application, e.localizedMessage, Toast.LENGTH_LONG).show()
-                    null
+                    when {
+                        e is PlaybackBlockedException -> {
+                            Timber.w(e, "Playback blocked by server (%s)", e.errorCode)
+                            enforceConcurrentBlock("Límite de pantallas alcanzado", e.userMessage)
+                            return@launch
+                        }
+                        sessionEventManager.isUnauthorizedError(e) -> {
+                            Timber.w(e, "Unauthorized error during initializePlayer")
+                            sessionEventManager.handleUnauthorizedError(e)
+                            return@launch
+                        }
+                        else -> {
+                            Timber.e(e)
+                            Toast.makeText(application, e.localizedMessage, Toast.LENGTH_LONG).show()
+                            null
+                        }
+                    }
                 }
+
+            if (isBlockedByConcurrentLimit) return@launch
 
             if (startItem == null) {
                 Timber.e("No start item, stopping player initialization")
+                eventsChannel.trySend(PlayerEvents.NavigateBack)
                 return@launch
             }
 
             items = mutableListOf(startItem)
             currentMediaItemIndex = 0
             val decision = selectEngineDecision(startItem)
-            cacheManager?.prepareForPlayback(
-                itemId = if (startItem.isLiveTv) null else startItem.itemId,
-                clearMpvCache = decision == PlayerEngineDecision.EXOPLAYER,
+            val isLocalStartItem = isLocalPlaybackUri(startItem.mediaSourceUri)
+            Timber.i(
+                "Resolved startItem: id=%s, local=%b, liveTv=%b, source=%s, bitrate=%s, range=%s, assSubs=%b, engine=%s, uri=%s",
+                startItem.itemId,
+                isLocalStartItem,
+                startItem.isLiveTv,
+                startItem.sourceName.ifBlank { "default" },
+                startItem.sourceBitrate?.toString() ?: "unknown",
+                startItem.videoRangeLabel ?: "SDR",
+                startItem.hasAssSubtitles,
+                decision.name,
+                redactStreamUri(startItem.mediaSourceUri),
             )
+            if (!isLocalStartItem) {
+                cacheManager?.prepareForPlayback(
+                    itemId = if (startItem.isLiveTv) null else startItem.itemId,
+                    clearMpvCache = decision == PlayerEngineDecision.EXOPLAYER,
+                )
+            }
+            if (isBlockedByConcurrentLimit) return@launch
             applyDirectEngineSelection(startItem, decision)
 
             val mediaItems = mutableListOf<MediaItem>()
@@ -542,6 +648,7 @@ internal constructor(
                 }
             playbackPosition = 0L
 
+            if (isBlockedByConcurrentLimit) return@launch
             player.setMediaItems(mediaItems, 0, startPosition)
             player.prepare()
             player.play()
@@ -551,7 +658,7 @@ internal constructor(
 
     private fun startBufferingWatchdogIfNeeded() {
         bufferingWatchdogJob?.cancel()
-        if (player !is ExoPlayer || hasFailedOverToMpv) return
+        if (isBlockedByConcurrentLimit || player !is ExoPlayer || hasFailedOverToMpv) return
         bufferingWatchdogJob =
             viewModelScope.launch {
                 val isLive =
@@ -560,14 +667,20 @@ internal constructor(
                 val baseTimeoutMs = if (isLive) 10_000L else 18_000L
                 val graceMs = 8_000L
                 delay(baseTimeoutMs)
-                if (player is ExoPlayer && !_uiState.value.fileLoaded && !hasFailedOverToMpv) {
+                if (
+                    !isBlockedByConcurrentLimit &&
+                        player is ExoPlayer &&
+                        !_uiState.value.fileLoaded &&
+                        !hasFailedOverToMpv
+                ) {
                     val bufferedAheadMs =
                         (player.bufferedPosition - player.currentPosition.coerceAtLeast(0L))
                             .coerceAtLeast(0L)
                     if (bufferedAheadMs > 500L) {
                         delay(graceMs)
                         if (
-                            player is ExoPlayer &&
+                            !isBlockedByConcurrentLimit &&
+                                player is ExoPlayer &&
                                 !_uiState.value.fileLoaded &&
                                 !hasFailedOverToMpv
                         ) {
@@ -585,7 +698,7 @@ internal constructor(
     }
 
     private fun failoverToMpv(reason: String) {
-        if (hasFailedOverToMpv || player !is ExoPlayer) return
+        if (isBlockedByConcurrentLimit || hasFailedOverToMpv || player !is ExoPlayer) return
         hasFailedOverToMpv = true
         mpvFallbackReason = reason
         bufferingWatchdogJob?.cancel()
@@ -598,15 +711,32 @@ internal constructor(
                 ?: items.getOrNull(oldPlayer.currentMediaItemIndex)
                 ?: items.firstOrNull { it.itemId == _uiState.value.currentItemId }
                 ?: items.firstOrNull()
-        val rawPosition = oldPlayer.currentPosition
-        val resumePos =
-            when {
-                rawPosition > 0L && rawPosition != C.TIME_UNSET -> rawPosition
-                targetItem != null &&
-                    targetItem.playbackPosition > 0L &&
-                    targetItem.playbackPosition != C.TIME_UNSET -> targetItem.playbackPosition
-                else -> 0L
-            }
+        val resumePos = resolveResumePositionMs(oldPlayer, targetItem)
+        Timber.w(
+            "failoverToMpv: reason=%s, itemId=%s, liveTv=%b, resumePosMs=%d",
+            reason,
+            targetItem?.itemId?.toString() ?: "unknown",
+            targetItem?.isLiveTv == true,
+            resumePos,
+        )
+
+        val mpvPlayer =
+            runCatching { buildMpvPlayer(isLiveTvMode = targetItem?.isLiveTv == true) }
+                .getOrElse { error ->
+                    Timber.e(error, "MPV failover failed during buildMpvPlayer")
+                    Toast.makeText(
+                            application,
+                            "Error al iniciar libmpv",
+                            Toast.LENGTH_LONG,
+                        )
+                        .show()
+                    return
+                }
+        player = mpvPlayer
+        appliedSessionTrackKey = null
+        neighborsLoadedForItemId = null
+        player.addListener(this)
+        eventsChannel.trySend(PlayerEvents.PlayerSwitched(mpvPlayer))
 
         try {
             oldPlayer.removeListener(this)
@@ -615,12 +745,6 @@ internal constructor(
         } catch (e: Exception) {
             Timber.w(e, "Error releasing ExoPlayer during MPV failover")
         }
-
-        val mpvPlayer = buildMpvPlayer()
-        player = mpvPlayer
-        appliedSessionTrackKey = null
-        neighborsLoadedForItemId = null
-        player.addListener(this)
 
         if (targetItem?.isLiveTv == true) {
             playbackSpeed = 1f
@@ -641,7 +765,6 @@ internal constructor(
             player.play()
         }
 
-        eventsChannel.trySend(PlayerEvents.PlayerSwitched(player))
         Toast.makeText(
                 application,
                 "Reproductor conmutado",
@@ -662,12 +785,18 @@ internal constructor(
                 .build()
         }
 
-        Timber.d("Stream url: $streamUrl")
-        val isHlsLive = isLiveTv || streamUrl.contains(".m3u8", ignoreCase = true)
+        Timber.d("Stream uri: %s", redactStreamUri(streamUrl))
+        val isHlsLive = isLiveTv
         val mediaItemBuilder =
             MediaItem.Builder()
                 .setMediaId(itemId.toString())
-                .setUri(streamUrl)
+                .apply {
+                    if (streamUrl.startsWith("/")) {
+                        setUri(Uri.fromFile(File(streamUrl)))
+                    } else {
+                        setUri(streamUrl)
+                    }
+                }
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(name).build())
                 .setSubtitleConfigurations(mediaSubtitles)
         if (streamUrl.contains(".m3u8", ignoreCase = true)) {
@@ -692,26 +821,29 @@ internal constructor(
     @OptIn(DelicateCoroutinesApi::class)
     private fun releasePlayer() {
         val mediaId = player.currentMediaItem?.mediaId
-        val position = player.currentPosition
+        val itemUuid = mediaId?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+        val position = player.currentPosition.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
         val duration = player.duration
         val liveStreamIds = items.mapNotNull { it.liveStreamId }.distinct()
-        GlobalScope.launch {
-            delay(200L)
+        val isLive = _uiState.value.isLiveTv
+        GlobalScope.launch(Dispatchers.IO) {
             try {
                 liveStreamIds.forEach { repository.closeLiveStream(it) }
-                if (mediaId != null && duration != C.TIME_UNSET) {
+                if (!isLive && itemUuid != null && duration != C.TIME_UNSET && duration > 0L) {
                     Timber.d("Sending playback stop")
+                    val pct = ((position.toDouble() / duration.toDouble()) * 100.0).toInt().coerceIn(0, 100)
                     repository.postPlaybackStop(
-                        UUID.fromString(mediaId),
+                        itemUuid,
                         position.times(10000),
-                        position.div(duration.toFloat()).times(100).toInt(),
+                        pct,
                     )
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Timber.e(e)
             }
         }
 
+        initializeJob?.cancel()
         transitionJob?.cancel()
         bufferingWatchdogJob?.cancel()
         errorRecoveryJob?.cancel()
@@ -725,9 +857,17 @@ internal constructor(
     }
 
     fun updatePlaybackProgress() {
+        if (isBlockedByConcurrentLimit) return
         Timber.d("Updating playback progress")
         viewModelScope.launch(Dispatchers.Main) {
-            savedStateHandle["position"] = player.currentPosition
+            if (isBlockedByConcurrentLimit) return@launch
+            val pos = player.currentPosition
+            if (pos != C.TIME_UNSET && pos >= 0L) {
+                savedStateHandle["position"] = pos
+                if (pos > 0L) {
+                    lastKnownPlaybackPositionMs = pos
+                }
+            }
             if (_uiState.value.isLiveTv) {
                 val nowMs = System.currentTimeMillis()
                 _uiState.update { it.copy(epgNowEpochSec = nowMs / 1000L) }
@@ -773,7 +913,11 @@ internal constructor(
                     }
                 }
             }
-            if (player.currentMediaItem != null && player.currentMediaItem!!.mediaId.isNotEmpty()) {
+            if (
+                !isBlockedByConcurrentLimit &&
+                    player.currentMediaItem != null &&
+                    player.currentMediaItem!!.mediaId.isNotEmpty()
+            ) {
                 val itemId = UUID.fromString(player.currentMediaItem!!.mediaId)
                 try {
                     repository.postPlaybackProgress(
@@ -839,6 +983,7 @@ internal constructor(
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        if (isBlockedByConcurrentLimit) return
         Timber.d("Playing MediaItem: ${mediaItem?.mediaId}")
         currentMediaItemSegments = emptyList()
         appliedSessionTrackKey = null
@@ -855,6 +1000,9 @@ internal constructor(
                             ?: return@launch
 
                     currentMediaItemIndex = items.indexOf(item).coerceAtLeast(0)
+                    lastKnownPlaybackPositionMs =
+                        item.playbackPosition.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
+                    savedStateHandle["position"] = lastKnownPlaybackPositionMs
                     val itemTitle =
                         if (item.parentIndexNumber != null && item.indexNumber != null) {
                             if (item.indexNumberEnd == null) {
@@ -899,12 +1047,15 @@ internal constructor(
                         )
                     }
                     startBufferingWatchdogIfNeeded()
-                    cacheManager?.prepareForPlayback(
-                        itemId = if (item.isLiveTv) null else item.itemId,
-                        clearMpvCache = player !is MPVPlayer,
-                    )
+                    val isLocalPlayback = isLocalPlaybackUri(item.mediaSourceUri)
+                    if (!isLocalPlayback) {
+                        cacheManager?.prepareForPlayback(
+                            itemId = if (item.isLiveTv) null else item.itemId,
+                            clearMpvCache = player !is MPVPlayer,
+                        )
+                    }
 
-                    if (!item.isLiveTv) {
+                    if (!item.isLiveTv && !isLocalPlayback) {
                         launch {
                             val currentItem =
                                 runCatching { repository.getItem(item.itemId) }.getOrNull()
@@ -920,16 +1071,30 @@ internal constructor(
                                 )
                             }
                         }
+                    } else if (!item.isLiveTv) {
+                        launch {
+                            val localItem =
+                                runCatching {
+                                        repository.getLocalMovie(item.itemId)
+                                            ?: repository.getLocalEpisode(item.itemId)
+                                    }
+                                    .getOrNull()
+                            if (localItem != null) {
+                                _uiState.update {
+                                    it.copy(isCurrentItemFavorite = localItem.favorite)
+                                }
+                            }
+                        }
                     }
 
-                    repository.postPlaybackStart(item.itemId)
+                    launch { runCatching { repository.postPlaybackStart(item.itemId) } }
 
                     if (!item.isLiveTv && (segmentsSkipButton || segmentsAutoSkip)) {
-                        getSegments(item.itemId)
+                        getSegments(item.itemId, isLocalPlayback = isLocalPlayback)
                     }
 
                     if (!item.isLiveTv && appPreferences.getValue(appPreferences.playerTrickplay)) {
-                        getTrickplay(item)
+                        launch { runCatching { getTrickplay(item) } }
                     }
 
                     Timber.tag("PlayerItems").d(items.map { it.indexNumber }.toString())
@@ -996,6 +1161,7 @@ internal constructor(
     }
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        if (isBlockedByConcurrentLimit) return
         // Report playback stopped for current item and transition to the next one
         if (
             !playWhenReady &&
@@ -1032,17 +1198,36 @@ internal constructor(
             }
             ExoPlayer.STATE_READY -> {
                 stateString = "ExoPlayer.STATE_READY     -"
+                if (isBlockedByConcurrentLimit) return
+                val isInitialReady = !_uiState.value.fileLoaded
                 bufferingWatchdogJob?.cancel()
                 liveReconnectJob?.cancel()
                 liveReconnectAttempts = 0
                 _uiState.update { it.copy(fileLoaded = true, isReconnectingLive = false) }
+                if (isInitialReady) {
+                    Timber.i(
+                        "Playback STATE_READY: engine=%s, itemId=%s, liveTv=%b, posMs=%d, durationMs=%d",
+                        player::class.java.simpleName,
+                        _uiState.value.currentItemId?.toString() ?: "unknown",
+                        _uiState.value.isLiveTv,
+                        player.currentPosition,
+                        player.duration,
+                    )
+                }
                 loadAdjacentEpisodesIfNeeded()
             }
             ExoPlayer.STATE_ENDED -> {
                 stateString = "ExoPlayer.STATE_ENDED     -"
+                if (isBlockedByConcurrentLimit) return
                 if (_uiState.value.isLiveTv) {
-                    Timber.w("Live TV stream reported STATE_ENDED; attempting auto-reconnect")
-                    reconnectCurrentChannel()
+                    if (liveReconnectAttempts < 1) {
+                        liveReconnectAttempts++
+                        Timber.w("Live TV stream reported STATE_ENDED; attempting auto-reconnect")
+                        reconnectCurrentChannel()
+                    } else {
+                        Timber.w("Live TV stream reported STATE_ENDED after reconnect limit")
+                        _uiState.update { it.copy(isReconnectingLive = false) }
+                    }
                 } else if (_uiState.value.similarItems.isNotEmpty()) {
                     _uiState.update { it.copy(playbackEnded = true) }
                 } else {
@@ -1053,9 +1238,68 @@ internal constructor(
         Timber.d("Changed player state to $stateString")
     }
 
+    internal fun resolveResumePositionMs(currentPlayer: Player, targetItem: PlayerItem?): Long {
+        val rawPosition = currentPlayer.currentPosition
+        val savedPosition = savedStateHandle.get<Long>("position")
+        return when {
+            rawPosition > 0L && rawPosition != C.TIME_UNSET -> rawPosition
+            lastKnownPlaybackPositionMs > 0L -> lastKnownPlaybackPositionMs
+            savedPosition != null && savedPosition > 0L && savedPosition != C.TIME_UNSET ->
+                savedPosition
+            targetItem != null &&
+                targetItem.playbackPosition > 0L &&
+                targetItem.playbackPosition != C.TIME_UNSET -> targetItem.playbackPosition
+            else -> 0L
+        }
+    }
+
+    override fun onPositionDiscontinuity(
+        oldPosition: Player.PositionInfo,
+        newPosition: Player.PositionInfo,
+        reason: Int,
+    ) {
+        if (
+            reason == Player.DISCONTINUITY_REASON_SEEK &&
+                newPosition.positionMs >= 0L &&
+                newPosition.positionMs != C.TIME_UNSET
+        ) {
+            lastKnownPlaybackPositionMs = newPosition.positionMs
+            savedStateHandle["position"] = newPosition.positionMs
+        }
+    }
+
     override fun onPlayerError(error: PlaybackException) {
         super.onPlayerError(error)
-        Timber.e(error, "Playback error in backend (%s)", error.errorCodeName)
+        if (isBlockedByConcurrentLimit) return
+        val httpError = findInvalidResponseCodeException(error.cause)
+        Timber.e(
+            error,
+            "Playback error in engine=%s, code=%s (%d), httpStatus=%s, itemId=%s, liveTv=%b",
+            player::class.java.simpleName,
+            error.errorCodeName,
+            error.errorCode,
+            httpError?.responseCode?.toString() ?: "none",
+            _uiState.value.currentItemId?.toString() ?: "unknown",
+            _uiState.value.isLiveTv,
+        )
+        if (httpError != null) {
+            when (httpError.responseCode) {
+                401 -> {
+                    Timber.w("HTTP 401 during playback; revoking session without failover")
+                    sessionEventManager.handleUnauthorizedError(error)
+                    return
+                }
+                403 -> {
+                    Timber.w("HTTP 403 during playback; enforcing block without failover")
+                    enforceConcurrentBlock(
+                        header = "Reproducción restringida",
+                        text =
+                            "El servidor rechazó la reproducción (HTTP 403). Verifica tu límite de pantallas simultáneas o tu sesión.",
+                    )
+                    return
+                }
+            }
+        }
         if (_uiState.value.isLiveTv && liveReconnectAttempts < 1) {
             liveReconnectAttempts++
             Timber.w(
@@ -1074,6 +1318,7 @@ internal constructor(
 
         val isRecoverableHttpOrNetworkError =
             error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
                 error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
                 error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
                 error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
@@ -1085,20 +1330,24 @@ internal constructor(
                 currentMediaId !in retriedSourceRefreshItemIds
         ) {
             retriedSourceRefreshItemIds.add(currentMediaId)
-            val rawPosition = player.currentPosition
-            val resumePos =
-                rawPosition.takeIf { it > 0L && it != C.TIME_UNSET }
-                    ?: items.firstOrNull { it.itemId == currentMediaId }?.playbackPosition
-                    ?: 0L
+            val targetItem = items.firstOrNull { it.itemId == currentMediaId }
+            val resumePos = resolveResumePositionMs(player, targetItem)
             bufferingWatchdogJob?.cancel()
             errorRecoveryJob?.cancel()
             errorRecoveryJob =
                 viewModelScope.launch {
                     val refreshedItem =
-                        runCatching { playlistManager.refreshItemSource(currentMediaId, resumePos) }
-                            .getOrNull()
+                        try {
+                            playlistManager.refreshItemSource(currentMediaId, resumePos)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Timber.w(e, "Source refresh failed")
+                            null
+                        }
+                    if (!isActive) return@launch
                     if (refreshedItem != null) {
-                        cacheManager?.evictItem(currentMediaId)
+                        cacheManager?.evictItemSync(currentMediaId)
                         items = mutableListOf(refreshedItem)
                         currentMediaItemIndex = 0
                         neighborsLoadedForItemId = null
@@ -1308,6 +1557,7 @@ internal constructor(
     override fun onCleared() {
         super.onCleared()
         Timber.d("Clearing Player ViewModel")
+        sessionEventManager.setPlayerForeground(false)
         releasePlayer()
     }
 
@@ -1470,9 +1720,16 @@ internal constructor(
         player.setPlaybackSpeed(speed)
     }
 
-    private suspend fun getSegments(itemId: UUID) {
+    private suspend fun getSegments(itemId: UUID, isLocalPlayback: Boolean = false) {
         try {
-            currentMediaItemSegments = repository.getSegments(itemId)
+            currentMediaItemSegments =
+                if (isLocalPlayback) {
+                    repository.getLocalSegments(itemId)
+                } else {
+                    repository.getSegments(itemId)
+                }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             currentMediaItemSegments = emptyList()
             Timber.e(e)
@@ -1493,25 +1750,36 @@ internal constructor(
                     .toInt()
             val bitmaps = mutableListOf<Bitmap>()
 
-            for (i in 0..maxIndex) {
+            for (i in 0 until maxIndex) {
                 repository.getTrickplayData(item.itemId, trickplayInfo.width, i)?.let { byteArray ->
-                    val fullBitmap = BitmapFactory.decodeByteArray(byteArray, 0, byteArray.size)
-                    for (offsetY in
-                        0..<trickplayInfo.height * trickplayInfo.tileHeight step
-                            trickplayInfo.height) {
-                        for (offsetX in
-                            0..<trickplayInfo.width * trickplayInfo.tileWidth step
-                                trickplayInfo.width) {
-                            val bitmap =
-                                Bitmap.createBitmap(
-                                    fullBitmap,
-                                    offsetX,
-                                    offsetY,
-                                    trickplayInfo.width,
-                                    trickplayInfo.height,
-                                )
-                            bitmaps.add(bitmap)
+                    val fullBitmap =
+                        BitmapFactory.decodeByteArray(byteArray, 0, byteArray.size)
+                            ?: return@let
+                    try {
+                        for (offsetY in
+                            0..<trickplayInfo.height * trickplayInfo.tileHeight step
+                                trickplayInfo.height) {
+                            for (offsetX in
+                                0..<trickplayInfo.width * trickplayInfo.tileWidth step
+                                    trickplayInfo.width) {
+                                if (
+                                    offsetX + trickplayInfo.width <= fullBitmap.width &&
+                                        offsetY + trickplayInfo.height <= fullBitmap.height
+                                ) {
+                                    val bitmap =
+                                        Bitmap.createBitmap(
+                                            fullBitmap,
+                                            offsetX,
+                                            offsetY,
+                                            trickplayInfo.width,
+                                            trickplayInfo.height,
+                                        )
+                                    bitmaps.add(bitmap)
+                                }
+                            }
                         }
+                    } finally {
+                        fullBitmap.recycle()
                     }
                 }
             }
@@ -1653,6 +1921,7 @@ internal constructor(
     }
 
     fun switchToEpisode(episodeId: UUID) {
+        if (isBlockedByConcurrentLimit) return
         liveReconnectJob?.cancel()
         playbackPosition = 0L
         currentMediaItemIndex = 0
@@ -1665,11 +1934,13 @@ internal constructor(
     }
 
     fun switchChannel(delta: Int): Boolean {
+        if (isBlockedByConcurrentLimit) return false
         val nextChannelId = playlistManager.getChannelIdAtOffset(delta) ?: return false
         return switchToChannel(nextChannelId)
     }
 
     fun switchToChannel(channelId: UUID): Boolean {
+        if (isBlockedByConcurrentLimit) return false
         liveReconnectJob?.cancel()
         liveReconnectAttempts = 0
         playbackPosition = 0L
@@ -1690,6 +1961,7 @@ internal constructor(
     }
 
     fun reconnectCurrentChannel(delayMs: Long = 800L) {
+        if (isBlockedByConcurrentLimit) return
         val channelId = _uiState.value.currentChannel?.id ?: _uiState.value.currentItemId ?: return
         liveReconnectJob?.cancel()
         playbackPosition = 0L
@@ -1699,6 +1971,7 @@ internal constructor(
         liveReconnectJob =
             viewModelScope.launch {
                 if (delayMs > 0L) delay(delayMs)
+                if (isBlockedByConcurrentLimit) return@launch
                 val previousLiveStreamIds = items.mapNotNull { it.liveStreamId }.distinct()
                 previousLiveStreamIds.forEach { repository.closeLiveStream(it) }
                 initializePlayer(

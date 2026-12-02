@@ -4,15 +4,21 @@ import android.app.ActivityManager
 import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
+import android.net.Uri
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import dev.jdtech.jellyfin.cache.MediaCacheEvictionBus
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
+import io.mockk.verify
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -33,6 +39,12 @@ class JellyxCacheManagerTest {
         context = mockk(relaxed = true)
         every { context.cacheDir } returns cacheDir
         every { context.noBackupFilesDir } returns noBackupDir
+        mockkStatic(Uri::class)
+    }
+
+    @After
+    fun tearDown() {
+        unmockkStatic(Uri::class)
     }
 
     @Test
@@ -107,24 +119,81 @@ class JellyxCacheManagerTest {
         every { context.getSystemService(Context.ACTIVITY_SERVICE) } returns activityManager
 
         val directSource = mockk<DataSource>(relaxed = true)
+        every { directSource.open(any()) } returns 123L
         val upstreamFactory = DataSource.Factory { directSource }
+        var cacheFactoryCalled = false
 
         val lowRamTvManager = JellyxCacheManager(context, MediaCacheEvictionBus())
+        lowRamTvManager.simpleCacheFactory = {
+            cacheFactoryCalled = true
+            throw AssertionError("SimpleCache should not be created on low-RAM TV")
+        }
         assertFalse(lowRamTvManager.shouldUseDiskCache())
 
+        val remoteUri = mockk<Uri>(relaxed = true) {
+            every { scheme } returns "https"
+            every { this@mockk.toString() } returns "https://example.com/movie.mkv"
+        }
+        val dataSpec = DataSpec(remoteUri)
+
         val factory = lowRamTvManager.buildCacheDataSourceFactory(upstreamFactory)
-        assertSame(directSource, factory.createDataSource())
+        val dataSource = factory.createDataSource()
+        assertEquals(123L, dataSource.open(dataSpec))
+        verify(exactly = 1) { directSource.open(dataSpec) }
+        assertFalse(cacheFactoryCalled)
     }
 
     @Test
     fun `buildCacheDataSourceFactory falls back safely when SimpleCache initialization fails`() {
         val directSource = mockk<DataSource>(relaxed = true)
+        every { directSource.open(any()) } returns 456L
         val upstreamFactory = DataSource.Factory { directSource }
 
         val manager = JellyxCacheManager(context, MediaCacheEvictionBus())
         manager.simpleCacheFactory = { throw IllegalStateException("Simulated SimpleCache failure") }
+
+        val remoteUri = mockk<Uri>(relaxed = true) {
+            every { scheme } returns "https"
+            every { this@mockk.toString() } returns "https://example.com/movie.mkv"
+        }
+        val dataSpec = DataSpec(remoteUri)
+
         val factory = manager.buildCacheDataSourceFactory(upstreamFactory)
-        assertSame(directSource, factory.createDataSource())
+        val dataSource = factory.createDataSource()
+        assertEquals(456L, dataSource.open(dataSpec))
+        verify(exactly = 1) { directSource.open(dataSpec) }
+    }
+
+    @Test
+    fun `LiveTvBypassDataSource skips SimpleCache completely for file and slash local paths`() {
+        val directSource = mockk<DataSource>(relaxed = true)
+        every { directSource.open(any()) } returns 789L
+        val upstreamFactory = DataSource.Factory { directSource }
+        var simpleCacheCreated = false
+
+        val manager = JellyxCacheManager(context, MediaCacheEvictionBus())
+        manager.simpleCacheFactory = {
+            simpleCacheCreated = true
+            throw AssertionError("SimpleCache must never be initialized for local playback")
+        }
+
+        val factory = manager.buildCacheDataSourceFactory(upstreamFactory)
+        val fileUri = mockk<Uri>(relaxed = true) {
+            every { scheme } returns "file"
+            every { this@mockk.toString() } returns "file:///data/user/0/app/no_backup/offline_cache/movie.jellyx"
+        }
+        val slashUri = mockk<Uri>(relaxed = true) {
+            every { scheme } returns null
+            every { this@mockk.toString() } returns "/data/user/0/app/no_backup/offline_cache/movie.jellyx"
+        }
+
+        val fileDataSource = factory.createDataSource()
+        assertEquals(789L, fileDataSource.open(DataSpec(fileUri)))
+        val slashDataSource = factory.createDataSource()
+        assertEquals(789L, slashDataSource.open(DataSpec(slashUri)))
+
+        verify(exactly = 2) { directSource.open(any()) }
+        assertFalse(simpleCacheCreated)
     }
 }
 

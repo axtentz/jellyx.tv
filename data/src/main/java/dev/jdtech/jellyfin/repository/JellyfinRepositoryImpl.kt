@@ -19,7 +19,9 @@ import dev.jdtech.jellyfin.models.JellyxSeason
 import dev.jdtech.jellyfin.models.JellyxSegment
 import dev.jdtech.jellyfin.models.JellyxShow
 import dev.jdtech.jellyfin.models.JellyxSource
+import dev.jdtech.jellyfin.models.JellyxSourceType
 import dev.jdtech.jellyfin.models.LatestReleasesRanker
+import dev.jdtech.jellyfin.models.PlaybackBlockedException
 import dev.jdtech.jellyfin.models.ReleaseCandidate
 import dev.jdtech.jellyfin.models.SortBy
 import dev.jdtech.jellyfin.models.SortOrder
@@ -39,6 +41,7 @@ import java.io.File
 import java.time.LocalDateTime
 import java.util.Locale
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -47,7 +50,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.jellyfin.sdk.api.client.exception.InvalidStatusException
 import org.jellyfin.sdk.model.api.BaseItemDto
+import org.jellyfin.sdk.model.api.BaseItemDtoQueryResult
 import org.jellyfin.sdk.model.api.BaseItemKind
 import org.jellyfin.sdk.model.api.DeviceOptionsDto
 import org.jellyfin.sdk.model.api.DeviceProfile
@@ -89,78 +94,109 @@ class JellyfinRepositoryImpl(
     private var cachedStudiosUserId: UUID? = null
     private var cachedStudiosFetchedAtMs: Long = 0L
     private var cachedStudios: List<Pair<UUID, String>> = emptyList()
+    private var hasCachedStudios: Boolean = false
+    private val tagsMutex = Mutex()
+    private var cachedTagsUserId: UUID? = null
+    private var cachedTagsFetchedAtMs: Long = 0L
+    private var cachedTags: List<String> = emptyList()
+    private var hasCachedTags: Boolean = false
+
+    private suspend fun resolveUserIdOrNull(): UUID? {
+        jellyfinApi.userId?.let { return it }
+        val serverId = appPreferences.getValue(appPreferences.currentServer) ?: return null
+        return database.getServerCurrentUser(serverId)?.id
+    }
+
+    private suspend fun requireUserId(): UUID =
+        resolveUserIdOrNull() ?: throw IllegalStateException("No active Jellyfin user session")
 
     override suspend fun getPublicSystemInfo(): PublicSystemInfo =
         withContext(Dispatchers.IO) { jellyfinApi.systemApi.getPublicSystemInfo().content }
 
     override suspend fun getUserViews(): List<BaseItemDto> =
         withContext(Dispatchers.IO) {
-            jellyfinApi.userViewApi.getUserViews(jellyfinApi.userId!!).content.items
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
+            jellyfinApi.userViewApi.getUserViews(userId).content.items
         }
 
     override suspend fun getEpisode(itemId: UUID): JellyxEpisode =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull()
             try {
+                val activeUserId =
+                    userId ?: throw IllegalStateException("No active Jellyfin user session")
                 jellyfinApi.libraryApi
-                    .getItem(itemId, jellyfinApi.userId!!)
+                    .getItem(itemId, activeUserId)
                     .content
-                    .toJellyxEpisode(this@JellyfinRepositoryImpl, database)!!
+                    .toJellyxEpisode(this@JellyfinRepositoryImpl, database)
+                    ?: throw NoSuchElementException("Episode not found: $itemId")
             } catch (e: Exception) {
-                val userId = jellyfinApi.userId ?: throw e
+                if (userId == null) throw e
                 database.getEpisodeOrNull(itemId)?.toJellyxEpisode(database, userId) ?: throw e
             }
         }
 
     override suspend fun getMovie(itemId: UUID): JellyxMovie =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull()
             try {
+                val activeUserId =
+                    userId ?: throw IllegalStateException("No active Jellyfin user session")
                 jellyfinApi.libraryApi
-                    .getItem(itemId, jellyfinApi.userId!!)
+                    .getItem(itemId, activeUserId)
                     .content
                     .toJellyxMovie(this@JellyfinRepositoryImpl, database)
             } catch (e: Exception) {
-                val userId = jellyfinApi.userId ?: throw e
+                if (userId == null) throw e
                 database.getMovieOrNull(itemId)?.toJellyxMovie(database, userId) ?: throw e
             }
         }
 
     override suspend fun getShow(itemId: UUID): JellyxShow =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull()
             try {
+                val activeUserId =
+                    userId ?: throw IllegalStateException("No active Jellyfin user session")
                 jellyfinApi.libraryApi
-                    .getItem(itemId, jellyfinApi.userId!!)
+                    .getItem(itemId, activeUserId)
                     .content
                     .toJellyxShow(this@JellyfinRepositoryImpl)
             } catch (e: Exception) {
-                val userId = jellyfinApi.userId ?: throw e
+                if (userId == null) throw e
                 database.getShowOrNull(itemId)?.toJellyxShow(database, userId) ?: throw e
             }
         }
 
     override suspend fun getSeason(itemId: UUID): JellyxSeason =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull()
             try {
+                val activeUserId =
+                    userId ?: throw IllegalStateException("No active Jellyfin user session")
                 jellyfinApi.libraryApi
-                    .getItem(itemId, jellyfinApi.userId!!)
+                    .getItem(itemId, activeUserId)
                     .content
                     .toJellyxSeason(this@JellyfinRepositoryImpl)
             } catch (e: Exception) {
-                val userId = jellyfinApi.userId ?: throw e
+                if (userId == null) throw e
                 database.getSeasonOrNull(itemId)?.toJellyxSeason(database, userId) ?: throw e
             }
         }
 
     override suspend fun getLibraries(): List<JellyxCollection> =
         withContext(Dispatchers.IO) {
-            jellyfinApi.libraryApi.getItems(jellyfinApi.userId!!).content.items.mapNotNull {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
+            jellyfinApi.libraryApi.getItems(userId).content.items.mapNotNull {
                 it.toJellyxCollection(this@JellyfinRepositoryImpl)
             }
         }
 
     override suspend fun getItem(itemId: UUID): JellyxItem? =
         withContext(Dispatchers.IO) {
+            val userId = requireUserId()
             jellyfinApi.libraryApi
-                .getItem(itemId = itemId, userId = jellyfinApi.userId!!)
+                .getItem(itemId = itemId, userId = userId)
                 .content
                 .toJellyxItem(this@JellyfinRepositoryImpl, database)
         }
@@ -175,9 +211,10 @@ class JellyfinRepositoryImpl(
         limit: Int?,
     ): List<JellyxItem> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             jellyfinApi.libraryApi
                 .getItems(
-                    jellyfinApi.userId!!,
+                    userId,
                     parentId = parentId,
                     includeItemTypes = includeTypes,
                     recursive = recursive,
@@ -210,8 +247,9 @@ class JellyfinRepositoryImpl(
 
     override suspend fun getPerson(personId: UUID): JellyxPerson =
         withContext(Dispatchers.IO) {
+            val userId = requireUserId()
             jellyfinApi.libraryApi
-                .getItem(personId, jellyfinApi.userId!!)
+                .getItem(personId, userId)
                 .content
                 .toJellyxPerson(this@JellyfinRepositoryImpl)
         }
@@ -222,9 +260,10 @@ class JellyfinRepositoryImpl(
         recursive: Boolean,
     ): List<JellyxItem> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             jellyfinApi.libraryApi
                 .getItems(
-                    jellyfinApi.userId!!,
+                    userId,
                     personIds = personIds,
                     includeItemTypes = includeTypes,
                     recursive = recursive,
@@ -236,9 +275,10 @@ class JellyfinRepositoryImpl(
 
     override suspend fun getFavoriteItems(): List<JellyxItem> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             jellyfinApi.libraryApi
                 .getItems(
-                    jellyfinApi.userId!!,
+                    userId,
                     filters = listOf(ItemFilter.IS_FAVORITE),
                     includeItemTypes =
                         listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES, BaseItemKind.EPISODE),
@@ -249,33 +289,182 @@ class JellyfinRepositoryImpl(
                 .mapNotNull { it.toJellyxItem(this@JellyfinRepositoryImpl, database) }
         }
 
+    private suspend fun fetchAllStudiosPaged(
+        userId: UUID,
+        pageSize: Int = STUDIOS_PAGE_SIZE,
+        maxPages: Int = MAX_STUDIO_PAGES,
+    ): Pair<List<Pair<UUID, String>>, Boolean> {
+        val collected = mutableListOf<Pair<UUID, String>>()
+        var startIndex = 0
+        var totalFetched = 0
+        var completedCleanly = true
+        for (page in 0 until maxPages) {
+            val result =
+                try {
+                    jellyfinApi.studioApi
+                        .getStudios(
+                            userId = userId,
+                            startIndex = startIndex,
+                            limit = pageSize,
+                            enableTotalRecordCount = true,
+                        )
+                        .content
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.w(e, "Failed to fetch studios page=%d startIndex=%d", page, startIndex)
+                    completedCleanly = false
+                    break
+                }
+            if (result.items.isEmpty()) break
+            for (dto in result.items) {
+                val name = dto.name?.takeIf { it.isNotBlank() } ?: continue
+                collected += dto.id to name
+            }
+            totalFetched += result.items.size
+            startIndex += result.items.size
+            if (result.totalRecordCount > 0 && totalFetched >= result.totalRecordCount) {
+                break
+            }
+        }
+        return collected to completedCleanly
+    }
+
+    private suspend fun fetchAllItemsPaged(
+        pageSize: Int = ITEMS_PAGE_SIZE,
+        maxPages: Int = MAX_ITEM_PAGES,
+        label: String,
+        fetchPage: suspend (startIndex: Int, limit: Int) -> BaseItemDtoQueryResult,
+    ): List<JellyxItem> {
+        val collectedDtos = mutableListOf<BaseItemDto>()
+        var startIndex = 0
+        for (page in 0 until maxPages) {
+            val result =
+                try {
+                    fetchPage(startIndex, pageSize)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.w(e, "Failed to fetch %s page=%d startIndex=%d", label, page, startIndex)
+                    break
+                }
+            if (result.items.isEmpty()) break
+            collectedDtos.addAll(result.items)
+            startIndex += result.items.size
+            if (result.totalRecordCount > 0 && collectedDtos.size >= result.totalRecordCount) {
+                break
+            }
+        }
+        return collectedDtos.mapNotNull { it.toJellyxItem(this@JellyfinRepositoryImpl, database) }
+    }
+
+    private suspend fun fetchPagedLibraryItems(
+        userId: UUID,
+        label: String,
+        parentId: UUID? = null,
+        studioIds: List<UUID> = emptyList(),
+        studios: List<String> = emptyList(),
+        tags: List<String> = emptyList(),
+        searchTerm: String? = null,
+        includeItemTypes: List<BaseItemKind> = listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES),
+        fields: List<ItemFields> = listOf(ItemFields.PROVIDER_IDS),
+        sortBy: List<ItemSortBy> = emptyList(),
+    ): List<JellyxItem> =
+        fetchAllItemsPaged(label = label) { startIndex, limit ->
+            jellyfinApi.libraryApi
+                .getItems(
+                    userId = userId,
+                    parentId = parentId,
+                    studioIds = studioIds,
+                    studios = studios,
+                    tags = tags,
+                    searchTerm = searchTerm,
+                    includeItemTypes = includeItemTypes,
+                    recursive = true,
+                    fields = fields,
+                    sortBy = sortBy,
+                    startIndex = startIndex,
+                    limit = limit,
+                    enableTotalRecordCount = true,
+                )
+                .content
+        }
+
     private suspend fun getCachedServerStudios(userId: UUID): List<Pair<UUID, String>> =
         studiosMutex.withLock {
             val now = System.currentTimeMillis()
             if (
-                cachedStudiosUserId == userId &&
-                    cachedStudios.isNotEmpty() &&
+                hasCachedStudios &&
+                    cachedStudiosUserId == userId &&
                     (now - cachedStudiosFetchedAtMs) <= STUDIOS_CACHE_TTL_MS
             ) {
                 return@withLock cachedStudios
             }
-            val fetched =
-                runCatching {
-                        jellyfinApi.studioApi
-                            .getStudios(userId = userId)
-                            .content
-                            .items
-                            .mapNotNull { dto ->
-                                dto.name?.takeIf { it.isNotBlank() }?.let { dto.id to it }
-                            }
-                    }
-                    .getOrDefault(emptyList())
-            if (fetched.isNotEmpty()) {
+            val (fetched, completedCleanly) = fetchAllStudiosPaged(userId)
+            if (completedCleanly) {
                 cachedStudiosUserId = userId
                 cachedStudiosFetchedAtMs = now
                 cachedStudios = fetched
+                hasCachedStudios = true
             }
             fetched
+        }
+
+    private suspend fun fetchTagsSafe(
+        label: String,
+        fetch: suspend () -> List<String>?,
+    ): Pair<List<String>, Boolean> =
+        try {
+            fetch().orEmpty().filter { it.isNotBlank() }.distinct() to true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "Failed to fetch %s", label)
+            emptyList<String>() to false
+        }
+
+    private suspend fun getCachedServerTags(userId: UUID): Pair<List<String>, Boolean> =
+        tagsMutex.withLock {
+            val now = System.currentTimeMillis()
+            if (
+                hasCachedTags &&
+                    cachedTagsUserId == userId &&
+                    (now - cachedTagsFetchedAtMs) <= STUDIOS_CACHE_TTL_MS
+            ) {
+                return@withLock cachedTags to true
+            }
+            val itemTypes = listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES)
+            val (primaryTags, primaryOk) =
+                fetchTagsSafe("queryFilters") {
+                    jellyfinApi.filterApi
+                        .getQueryFilters(userId = userId, includeItemTypes = itemTypes)
+                        .content
+                        .tags
+                }
+            val (fetched, fetchedOk) =
+                if (primaryTags.isNotEmpty()) {
+                    primaryTags to true
+                } else {
+                    val (legacyTags, legacyOk) =
+                        fetchTagsSafe("queryFiltersLegacy") {
+                            jellyfinApi.filterApi
+                                .getQueryFiltersLegacy(userId = userId, includeItemTypes = itemTypes)
+                                .content
+                                .tags
+                        }
+                    if (legacyTags.isNotEmpty() || legacyOk) {
+                        legacyTags to true
+                    } else {
+                        emptyList<String>() to primaryOk
+                    }
+                }
+            if (fetchedOk) {
+                cachedTagsUserId = userId
+                cachedTagsFetchedAtMs = now
+                cachedTags = fetched
+                hasCachedTags = true
+            }
+            fetched to fetchedOk
         }
 
     override suspend fun getItemsByStreamingPlatform(platformId: String): List<JellyxItem> =
@@ -284,118 +473,137 @@ class JellyfinRepositoryImpl(
                 StreamingPlatformCatalog.findById(platformId)
                     ?: StreamingPlatformCatalog.findByQuery(platformId)
                     ?: return@withContext emptyList()
-            val userId = jellyfinApi.userId!!
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             coroutineScope {
-                val serverStudios = getCachedServerStudios(userId)
-                val matchedIds = StreamingPlatformCatalog.matchStudioIds(spec, serverStudios)
+                val studiosDeferred = async { getCachedServerStudios(userId) }
+                val tagsDeferred = async { getCachedServerTags(userId) }
+                val boxSetsDeferred = async {
+                    fetchPagedLibraryItems(
+                        userId = userId,
+                        label = "boxSets(${spec.id})",
+                        includeItemTypes = listOf(BaseItemKind.BOX_SET),
+                        fields = emptyList(),
+                    ).filter { StreamingPlatformCatalog.matchesContainerName(spec, it.name) }
+                }
+                val viewsDeferred = async {
+                    runCatching { getUserViews() }
+                        .onFailure { throwable ->
+                            if (throwable is CancellationException) throw throwable
+                            Timber.w(throwable, "Failed to fetch user views for %s", spec.id)
+                        }
+                        .getOrDefault(emptyList())
+                        .filter { dto ->
+                            dto.name?.let { name ->
+                                StreamingPlatformCatalog.matchesContainerName(spec, name)
+                            } == true
+                        }
+                }
+                val searchTermDeferred = async {
+                    fetchPagedLibraryItems(
+                        userId = userId,
+                        label = "platformSearchTerm(${spec.id})",
+                        searchTerm = spec.displayLabel,
+                        sortBy = listOf(ItemSortBy.SORT_NAME),
+                    )
+                }
 
+                val serverStudios = studiosDeferred.await()
+                val matchedIds = StreamingPlatformCatalog.matchStudioIds(spec, serverStudios)
                 val studioQueries =
                     if (matchedIds.isNotEmpty()) {
                         matchedIds.chunked(25).map { chunk ->
                             async {
-                                runCatching {
-                                        jellyfinApi.libraryApi
-                                            .getItems(
-                                                userId = userId,
-                                                studioIds = chunk,
-                                                includeItemTypes =
-                                                    listOf(
-                                                        BaseItemKind.MOVIE,
-                                                        BaseItemKind.SERIES,
-                                                    ),
-                                                recursive = true,
-                                                fields = listOf(ItemFields.PROVIDER_IDS),
-                                                sortBy = listOf(ItemSortBy.SORT_NAME),
-                                            )
-                                            .content
-                                            .items
-                                            .mapNotNull {
-                                                it.toJellyxItem(
-                                                    this@JellyfinRepositoryImpl,
-                                                    database,
-                                                )
-                                            }
-                                    }
-                                    .getOrDefault(emptyList())
+                                fetchPagedLibraryItems(
+                                    userId = userId,
+                                    label = "platformStudioIds(${spec.id})",
+                                    studioIds = chunk,
+                                    sortBy = listOf(ItemSortBy.SORT_NAME),
+                                )
                             }
                         }
                     } else {
                         listOf(
                             async {
-                                runCatching {
-                                        jellyfinApi.libraryApi
-                                            .getItems(
-                                                userId = userId,
-                                                studios = spec.exactStudioNames.toList(),
-                                                includeItemTypes =
-                                                    listOf(
-                                                        BaseItemKind.MOVIE,
-                                                        BaseItemKind.SERIES,
-                                                    ),
-                                                recursive = true,
-                                                fields = listOf(ItemFields.PROVIDER_IDS),
-                                                sortBy = listOf(ItemSortBy.SORT_NAME),
-                                            )
-                                            .content
-                                            .items
-                                            .mapNotNull {
-                                                it.toJellyxItem(
-                                                    this@JellyfinRepositoryImpl,
-                                                    database,
-                                                )
-                                            }
-                                    }
-                                    .getOrDefault(emptyList())
+                                fetchPagedLibraryItems(
+                                    userId = userId,
+                                    label = "platformStudios(${spec.id})",
+                                    studios = spec.exactStudioNames.toList(),
+                                    sortBy = listOf(ItemSortBy.SORT_NAME),
+                                )
                             }
                         )
                     }
 
-                val tagQuery = async {
-                    runCatching {
-                            jellyfinApi.libraryApi
-                                .getItems(
-                                    userId = userId,
-                                    tags = spec.tagNames.toList(),
-                                    includeItemTypes =
-                                        listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES),
-                                    recursive = true,
-                                    fields = listOf(ItemFields.PROVIDER_IDS),
-                                    sortBy = listOf(ItemSortBy.SORT_NAME),
-                                )
-                                .content
-                                .items
-                                .mapNotNull {
-                                    it.toJellyxItem(this@JellyfinRepositoryImpl, database)
-                                }
+                val (serverTags, hasTagsSnapshot) = tagsDeferred.await()
+                val matchedTags =
+                    when {
+                        hasTagsSnapshot && serverTags.isEmpty() -> emptyList()
+                        hasTagsSnapshot -> StreamingPlatformCatalog.matchTagNames(spec, serverTags)
+                        else -> spec.tagNames
+                    }
+                val tagQueries =
+                    matchedTags.chunked(25).map { chunk ->
+                        async {
+                            fetchPagedLibraryItems(
+                                userId = userId,
+                                label = "platformTags(${spec.id})",
+                                tags = chunk,
+                                sortBy = listOf(ItemSortBy.SORT_NAME),
+                            )
                         }
-                        .getOrDefault(emptyList())
-                }
+                    }
+
+                val matchedContainerIds =
+                    (boxSetsDeferred.await().map { it.id } + viewsDeferred.await().map { it.id })
+                        .distinct()
+                val containerQueries =
+                    matchedContainerIds.map { containerId ->
+                        async {
+                            fetchPagedLibraryItems(
+                                userId = userId,
+                                label = "platformContainer(${spec.id}:$containerId)",
+                                parentId = containerId,
+                                sortBy = listOf(ItemSortBy.SORT_NAME),
+                            )
+                        }
+                    }
 
                 val studioResults = studioQueries.awaitAll().flatten()
-                val tagResults = tagQuery.await()
+                val tagResults = tagQueries.awaitAll().flatten()
+                val containerResults = containerQueries.awaitAll().flatten()
+                val searchTermResults = searchTermDeferred.await()
 
-                (studioResults + tagResults)
+                (studioResults + tagResults + containerResults + searchTermResults)
                     .distinctBy { it.id }
                     .sortedBy { it.name.lowercase(Locale.ROOT) }
             }
         }
 
+    override suspend fun getQuickSearchItems(query: String, limit: Int): List<JellyxItem> =
+        withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) return@withContext emptyList()
+            jellyfinApi.libraryApi
+                .getItems(
+                    userId = userId,
+                    searchTerm = trimmed,
+                    includeItemTypes = listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES),
+                    recursive = true,
+                    fields = listOf(ItemFields.OVERVIEW, ItemFields.PROVIDER_IDS),
+                    limit = limit,
+                )
+                .content
+                .items
+                .mapNotNull { it.toJellyxItem(this@JellyfinRepositoryImpl, database) }
+        }
+
     override suspend fun getSearchItems(query: String): List<JellyxItem> =
         withContext(Dispatchers.IO) {
-            val userId = jellyfinApi.userId!!
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             val trimmed = query.trim()
             if (trimmed.isEmpty()) {
-                return@withContext jellyfinApi.libraryApi
-                    .getItems(
-                        userId = userId,
-                        searchTerm = query,
-                        includeItemTypes = listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES),
-                        recursive = true,
-                        fields = listOf(ItemFields.PROVIDER_IDS),
-                    )
-                    .content
-                    .items
-                    .mapNotNull { it.toJellyxItem(this@JellyfinRepositoryImpl, database) }
+                return@withContext emptyList()
             }
 
             val matchedPlatform = StreamingPlatformCatalog.findByQuery(trimmed)
@@ -405,17 +613,11 @@ class JellyfinRepositoryImpl(
                         getItemsByStreamingPlatform(matchedPlatform.id)
                     }
                     val searchTermDeferred = async {
-                        jellyfinApi.libraryApi
-                            .getItems(
-                                userId = userId,
-                                searchTerm = query,
-                                includeItemTypes = listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES),
-                                recursive = true,
-                                fields = listOf(ItemFields.PROVIDER_IDS),
-                            )
-                            .content
-                            .items
-                            .mapNotNull { it.toJellyxItem(this@JellyfinRepositoryImpl, database) }
+                        fetchPagedLibraryItems(
+                            userId = userId,
+                            label = "searchPlatformTerm(${matchedPlatform.id})",
+                            searchTerm = query,
+                        )
                     }
                     (platformDeferred.await() + searchTermDeferred.await()).distinctBy { it.id }
                 }
@@ -423,89 +625,50 @@ class JellyfinRepositoryImpl(
 
             coroutineScope {
                 val bySearchTermDeferred = async {
-                    jellyfinApi.libraryApi
-                        .getItems(
-                            userId = userId,
-                            searchTerm = query,
-                            includeItemTypes = listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES),
-                            recursive = true,
-                            fields = listOf(ItemFields.PROVIDER_IDS),
-                        )
-                        .content
-                        .items
-                        .mapNotNull { it.toJellyxItem(this@JellyfinRepositoryImpl, database) }
+                    fetchPagedLibraryItems(
+                        userId = userId,
+                        label = "searchTerm",
+                        searchTerm = query,
+                    )
                 }
 
                 val byCachedStudioDeferred = async {
-                    runCatching {
-                            val serverStudios = getCachedServerStudios(userId)
-                            val matchedStudioIds =
-                                serverStudios
-                                    .filter { (_, name) ->
-                                        name.equals(trimmed, ignoreCase = true) ||
-                                            (trimmed.length >= 3 &&
-                                                name.contains(trimmed, ignoreCase = true))
-                                    }
-                                    .map { (id, _) -> id }
-                                    .distinct()
-                            if (matchedStudioIds.isEmpty()) {
-                                emptyList()
-                            } else {
-                                matchedStudioIds
-                                    .chunked(25)
-                                    .map { chunk ->
-                                        async {
-                                            runCatching {
-                                                    jellyfinApi.libraryApi
-                                                        .getItems(
-                                                            userId = userId,
-                                                            studioIds = chunk,
-                                                            includeItemTypes =
-                                                                listOf(
-                                                                    BaseItemKind.MOVIE,
-                                                                    BaseItemKind.SERIES,
-                                                                ),
-                                                            recursive = true,
-                                                            fields =
-                                                                listOf(ItemFields.PROVIDER_IDS),
-                                                        )
-                                                        .content
-                                                        .items
-                                                        .mapNotNull {
-                                                            it.toJellyxItem(
-                                                                this@JellyfinRepositoryImpl,
-                                                                database,
-                                                            )
-                                                        }
-                                                }
-                                                .getOrDefault(emptyList())
-                                        }
-                                    }
-                                    .awaitAll()
-                                    .flatten()
+                    val serverStudios = getCachedServerStudios(userId)
+                    val matchedStudioIds =
+                        serverStudios
+                            .filter { (_, name) ->
+                                name.equals(trimmed, ignoreCase = true) ||
+                                    (trimmed.length >= 4 &&
+                                        name.startsWith(trimmed, ignoreCase = true))
                             }
-                        }
-                        .getOrDefault(emptyList())
+                            .map { (id, _) -> id }
+                            .distinct()
+                            .take(20)
+                    if (matchedStudioIds.isEmpty()) {
+                        emptyList()
+                    } else {
+                        matchedStudioIds
+                            .chunked(25)
+                            .map { chunk ->
+                                async {
+                                    fetchPagedLibraryItems(
+                                        userId = userId,
+                                        label = "searchStudioIds",
+                                        studioIds = chunk,
+                                    )
+                                }
+                            }
+                            .awaitAll()
+                            .flatten()
+                    }
                 }
 
                 val byStudioDeferred = async {
-                    runCatching {
-                            jellyfinApi.libraryApi
-                                .getItems(
-                                    userId = userId,
-                                    studios = listOf(trimmed),
-                                    includeItemTypes =
-                                        listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES),
-                                    recursive = true,
-                                    fields = listOf(ItemFields.PROVIDER_IDS),
-                                )
-                                .content
-                                .items
-                                .mapNotNull {
-                                    it.toJellyxItem(this@JellyfinRepositoryImpl, database)
-                                }
-                        }
-                        .getOrDefault(emptyList())
+                    fetchPagedLibraryItems(
+                        userId = userId,
+                        label = "searchStudios",
+                        studios = listOf(trimmed),
+                    )
                 }
 
                 (bySearchTermDeferred.await() +
@@ -517,9 +680,10 @@ class JellyfinRepositoryImpl(
 
     override suspend fun getSuggestions(): List<JellyxItem> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             jellyfinApi.suggestionApi
                 .getSuggestions(
-                    jellyfinApi.userId!!,
+                    userId,
                     limit = 6,
                     type = listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES),
                 )
@@ -530,12 +694,13 @@ class JellyfinRepositoryImpl(
 
     override suspend fun getSimilarItems(itemId: UUID, limit: Int): List<JellyxItem> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             val similar =
                 runCatching {
                         jellyfinApi.libraryApi
                             .getSimilarItems(
                                 itemId = itemId,
-                                userId = jellyfinApi.userId!!,
+                                userId = userId,
                                 limit = limit,
                             )
                             .content
@@ -554,9 +719,10 @@ class JellyfinRepositoryImpl(
 
     override suspend fun getGenres(): List<String> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             runCatching {
                     jellyfinApi.genreApi
-                        .getGenres(userId = jellyfinApi.userId!!)
+                        .getGenres(userId = userId)
                         .content
                         .items
                         .mapNotNull { it.name?.trim() }
@@ -569,10 +735,11 @@ class JellyfinRepositoryImpl(
 
     override suspend fun getItemsByGenre(genre: String): List<JellyxItem> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             runCatching {
                     jellyfinApi.libraryApi
                         .getItems(
-                            userId = jellyfinApi.userId!!,
+                            userId = userId,
                             genres = listOf(genre),
                             includeItemTypes = listOf(BaseItemKind.MOVIE, BaseItemKind.SERIES),
                             recursive = true,
@@ -587,9 +754,10 @@ class JellyfinRepositoryImpl(
 
     override suspend fun getResumeItems(): List<JellyxItem> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             jellyfinApi.libraryApi
                 .getResumeItems(
-                    jellyfinApi.userId!!,
+                    userId,
                     limit = 12,
                     includeItemTypes = listOf(BaseItemKind.MOVIE, BaseItemKind.EPISODE),
                     fields = listOf(ItemFields.PROVIDER_IDS),
@@ -601,9 +769,10 @@ class JellyfinRepositoryImpl(
 
     override suspend fun getLatestMedia(parentId: UUID): List<JellyxItem> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             jellyfinApi.libraryApi
                 .getLatestMedia(
-                    jellyfinApi.userId!!,
+                    userId,
                     parentId = parentId,
                     limit = 16,
                     fields = listOf(ItemFields.PROVIDER_IDS),
@@ -618,7 +787,7 @@ class JellyfinRepositoryImpl(
         limit: Int,
     ): List<JellyxItem> =
         withContext(Dispatchers.IO) {
-            val userId = jellyfinApi.userId ?: return@withContext emptyList()
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             val now = LocalDateTime.now()
 
             when (collectionType) {
@@ -764,13 +933,16 @@ class JellyfinRepositoryImpl(
 
     override suspend fun getSeasons(seriesId: UUID, offline: Boolean): List<JellyxSeason> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull()
             if (!offline) {
                 try {
-                    jellyfinApi.showApi.getSeasons(seriesId, jellyfinApi.userId!!).content.items.map {
+                    val activeUserId =
+                        userId ?: throw IllegalStateException("No active Jellyfin user session")
+                    jellyfinApi.showApi.getSeasons(seriesId, activeUserId).content.items.map {
                         it.toJellyxSeason(this@JellyfinRepositoryImpl)
                     }
                 } catch (e: Exception) {
-                    val userId = jellyfinApi.userId ?: throw e
+                    if (userId == null) throw e
                     val local = database.getSeasonsByShowId(seriesId)
                     if (local.isNotEmpty()) {
                         local.map { it.toJellyxSeason(database, userId) }
@@ -779,18 +951,20 @@ class JellyfinRepositoryImpl(
                     }
                 }
             } else {
+                val activeUserId = userId ?: return@withContext emptyList()
                 database.getSeasonsByShowId(seriesId).map {
-                    it.toJellyxSeason(database, jellyfinApi.userId!!)
+                    it.toJellyxSeason(database, activeUserId)
                 }
             }
         }
 
     override suspend fun getNextUp(seriesId: UUID?): List<JellyxEpisode> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             try {
                 jellyfinApi.showApi
                     .getNextUp(
-                        jellyfinApi.userId!!,
+                        userId,
                         limit = 24,
                         seriesId = seriesId,
                         enableResumable = false,
@@ -800,13 +974,12 @@ class JellyfinRepositoryImpl(
                     .mapNotNull { it.toJellyxEpisode(this@JellyfinRepositoryImpl, database) }
             } catch (_: Exception) {
                 if (seriesId != null) {
-                    jellyfinApi.userId?.let { userId ->
-                        database
-                            .getEpisodesByShowId(seriesId)
-                            .map { it.toJellyxEpisode(database, userId) }
-                            .firstOrNull { !it.played }
-                            ?.let { listOf(it) }
-                    } ?: emptyList()
+                    database
+                        .getEpisodesByShowId(seriesId)
+                        .map { it.toJellyxEpisode(database, userId) }
+                        .firstOrNull { !it.played }
+                        ?.let { listOf(it) }
+                        ?: emptyList()
                 } else {
                     emptyList()
                 }
@@ -822,12 +995,15 @@ class JellyfinRepositoryImpl(
         offline: Boolean,
     ): List<JellyxEpisode> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull()
             if (!offline) {
                 try {
+                    val activeUserId =
+                        userId ?: throw IllegalStateException("No active Jellyfin user session")
                     jellyfinApi.showApi
                         .getEpisodes(
                             seriesId,
-                            jellyfinApi.userId!!,
+                            activeUserId,
                             seasonId = seasonId,
                             fields = fields,
                             startItemId = startItemId,
@@ -837,7 +1013,7 @@ class JellyfinRepositoryImpl(
                         .items
                         .mapNotNull { it.toJellyxEpisode(this@JellyfinRepositoryImpl, database) }
                 } catch (e: Exception) {
-                    val userId = jellyfinApi.userId ?: throw e
+                    if (userId == null) throw e
                     val local =
                         database.getEpisodesBySeasonId(seasonId).map {
                             it.toJellyxEpisode(database, userId)
@@ -849,8 +1025,9 @@ class JellyfinRepositoryImpl(
                     }
                 }
             } else {
+                val activeUserId = userId ?: return@withContext emptyList()
                 database.getEpisodesBySeasonId(seasonId).map {
-                    it.toJellyxEpisode(database, jellyfinApi.userId!!)
+                    it.toJellyxEpisode(database, activeUserId)
                 }
             }
         }
@@ -858,83 +1035,107 @@ class JellyfinRepositoryImpl(
     override suspend fun getMediaSources(itemId: UUID, includePath: Boolean): List<JellyxSource> =
         withContext(Dispatchers.IO) {
             val localSources = database.getSources(itemId).map { it.toJellyxSource(database) }
+            val hasCompletedLocalSource = localSources.any(::isCompletedLocalSource)
             val remoteSources =
                 try {
-                    jellyfinApi.mediaInfoApi
-                        .getPostedPlaybackInfo(
-                            itemId,
-                            PlaybackInfoDto(
-                                userId = jellyfinApi.userId!!,
-                                enableDirectPlay = true,
-                                enableDirectStream = true,
-                                enableTranscoding = includePath,
-                                allowVideoStreamCopy = true,
-                                allowAudioStreamCopy = true,
-                                autoOpenLiveStream = includePath,
-                                deviceProfile =
-                                    DeviceProfile(
-                                        name = "Direct play all",
-                                        maxStaticBitrate = 1_000_000_000,
-                                        maxStreamingBitrate = 1_000_000_000,
-                                        codecProfiles = emptyList(),
-                                        containerProfiles = emptyList(),
-                                        directPlayProfiles =
-                                            listOf(
-                                                DirectPlayProfile(
-                                                    container = "mp4,mkv,webm,mov,avi,ts,m2ts,mpegts,hls,m3u8",
-                                                    type = DlnaProfileType.VIDEO,
-                                                ),
-                                                DirectPlayProfile(
-                                                    container = "mp3,aac,flac,ogg,wav,opus,m4a",
-                                                    type = DlnaProfileType.AUDIO,
-                                                ),
-                                            ),
-                                        transcodingProfiles =
-                                            if (includePath) {
+                    val userId = requireUserId()
+                    val playbackInfo =
+                        jellyfinApi.mediaInfoApi
+                            .getPostedPlaybackInfo(
+                                itemId,
+                                PlaybackInfoDto(
+                                    userId = userId,
+                                    enableDirectPlay = true,
+                                    enableDirectStream = true,
+                                    enableTranscoding = includePath,
+                                    allowVideoStreamCopy = true,
+                                    allowAudioStreamCopy = true,
+                                    autoOpenLiveStream = includePath,
+                                    deviceProfile =
+                                        DeviceProfile(
+                                            name = "Direct play all",
+                                            maxStaticBitrate = 1_000_000_000,
+                                            maxStreamingBitrate = 1_000_000_000,
+                                            codecProfiles = emptyList(),
+                                            containerProfiles = emptyList(),
+                                            directPlayProfiles =
                                                 listOf(
-                                                    org.jellyfin.sdk.model.api.TranscodingProfile(
-                                                        container = "ts",
-                                                        type =
-                                                            org.jellyfin.sdk.model.api.DlnaProfileType
-                                                                .VIDEO,
-                                                        videoCodec = "h264,hevc",
-                                                        audioCodec = "aac,mp3,ac3,eac3",
-                                                        protocol =
-                                                            org.jellyfin.sdk.model.api
-                                                                .MediaStreamProtocol.HLS,
-                                                        estimateContentLength = false,
-                                                        enableMpegtsM2TsMode = false,
-                                                        transcodeSeekInfo =
-                                                            org.jellyfin.sdk.model.api
-                                                                .TranscodeSeekInfo.AUTO,
-                                                        copyTimestamps = true,
-                                                        context =
-                                                            org.jellyfin.sdk.model.api.EncodingContext
-                                                                .STREAMING,
-                                                        enableSubtitlesInManifest = false,
-                                                        minSegments = 1,
-                                                        segmentLength = 3,
-                                                        breakOnNonKeyFrames = true,
-                                                        conditions = emptyList(),
+                                                    DirectPlayProfile(
+                                                        container = "mp4,mkv,webm,mov,avi,ts,m2ts,mpegts,hls,m3u8",
+                                                        type = DlnaProfileType.VIDEO,
+                                                    ),
+                                                    DirectPlayProfile(
+                                                        container = "mp3,aac,flac,ogg,wav,opus,m4a",
+                                                        type = DlnaProfileType.AUDIO,
+                                                    ),
+                                                ),
+                                            transcodingProfiles =
+                                                if (includePath) {
+                                                    listOf(
+                                                        org.jellyfin.sdk.model.api.TranscodingProfile(
+                                                            container = "ts",
+                                                            type =
+                                                                org.jellyfin.sdk.model.api.DlnaProfileType
+                                                                    .VIDEO,
+                                                            videoCodec = "h264,hevc",
+                                                            audioCodec = "aac,mp3,ac3,eac3",
+                                                            protocol =
+                                                                org.jellyfin.sdk.model.api
+                                                                    .MediaStreamProtocol.HLS,
+                                                            estimateContentLength = false,
+                                                            enableMpegtsM2TsMode = false,
+                                                            transcodeSeekInfo =
+                                                                org.jellyfin.sdk.model.api
+                                                                    .TranscodeSeekInfo.AUTO,
+                                                            copyTimestamps = true,
+                                                            context =
+                                                                org.jellyfin.sdk.model.api.EncodingContext
+                                                                    .STREAMING,
+                                                            enableSubtitlesInManifest = false,
+                                                            minSegments = 1,
+                                                            segmentLength = 3,
+                                                            breakOnNonKeyFrames = true,
+                                                            conditions = emptyList(),
+                                                        )
                                                     )
-                                                )
-                                            } else {
-                                                emptyList()
-                                            },
-                                        subtitleProfiles =
-                                            listOf(
-                                                SubtitleProfile("srt", SubtitleDeliveryMethod.EXTERNAL),
-                                                SubtitleProfile("ass", SubtitleDeliveryMethod.EXTERNAL),
-                                            ),
-                                    ),
-                                maxStreamingBitrate = 1_000_000_000,
-                            ),
+                                                } else {
+                                                    emptyList()
+                                                },
+                                            subtitleProfiles =
+                                                listOf(
+                                                    SubtitleProfile("srt", SubtitleDeliveryMethod.EXTERNAL),
+                                                    SubtitleProfile("ass", SubtitleDeliveryMethod.EXTERNAL),
+                                                ),
+                                        ),
+                                    maxStreamingBitrate = 1_000_000_000,
+                                ),
+                            )
+                            .content
+                    if (
+                        !hasCompletedLocalSource &&
+                            playbackInfo.errorCode != null &&
+                            playbackInfo.mediaSources.isEmpty()
+                    ) {
+                        throw PlaybackBlockedException(
+                            playbackInfo.errorCode!!.serialName,
+                            "El servidor bloqueó la reproducción (${playbackInfo.errorCode!!.serialName}). Verifica el límite de pantallas autorizadas en tu cuenta.",
                         )
-                        .content
-                        .mediaSources
-                        .map { it.toJellyxSource(this@JellyfinRepositoryImpl, itemId, includePath) }
+                    }
+                    playbackInfo.mediaSources.map {
+                        it.toJellyxSource(this@JellyfinRepositoryImpl, itemId, includePath)
+                    }
                 } catch (e: Exception) {
-                    if (localSources.any { !it.path.endsWith(".download") && it.size > 0L }) {
+                    if (e is PlaybackBlockedException && !hasCompletedLocalSource) {
+                        throw e
+                    }
+                    if (
+                        e is InvalidStatusException &&
+                            (e.status == 401 || e.status == 403) &&
+                            !hasCompletedLocalSource
+                    ) {
+                        throw e
+                    }
+                    if (hasCompletedLocalSource) {
                         return@withContext localSources
                     }
                     throw e
@@ -962,6 +1163,9 @@ class JellyfinRepositoryImpl(
                 ""
             }
         }
+
+    override suspend fun getLocalSegments(itemId: UUID): List<JellyxSegment> =
+        segmentResolver.resolveLocalSegments(itemId)
 
     override suspend fun getSegments(itemId: UUID): List<JellyxSegment> =
         withContext(Dispatchers.IO) { segmentResolver.resolveSegments(itemId) }
@@ -1036,19 +1240,20 @@ class JellyfinRepositoryImpl(
     ) {
         Timber.d("Sending stop $itemId")
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext
             when {
                 playedPercentage < 10 -> {
-                    database.setPlaybackPositionTicks(itemId, jellyfinApi.userId!!, 0)
-                    database.setPlayed(jellyfinApi.userId!!, itemId, false)
+                    database.setPlaybackPositionTicks(itemId, userId, 0)
+                    database.setPlayed(userId, itemId, false)
                 }
                 playedPercentage > 90 -> {
-                    database.setPlaybackPositionTicks(itemId, jellyfinApi.userId!!, 0)
-                    database.setPlayed(jellyfinApi.userId!!, itemId, true)
+                    database.setPlaybackPositionTicks(itemId, userId, 0)
+                    database.setPlayed(userId, itemId, true)
                     cacheEvictionBus?.requestEviction(itemId)
                 }
                 else -> {
-                    database.setPlaybackPositionTicks(itemId, jellyfinApi.userId!!, positionTicks)
-                    database.setPlayed(jellyfinApi.userId!!, itemId, false)
+                    database.setPlaybackPositionTicks(itemId, userId, positionTicks)
+                    database.setPlayed(userId, itemId, false)
                 }
             }
             try {
@@ -1056,7 +1261,7 @@ class JellyfinRepositoryImpl(
                     PlaybackStopInfo(itemId = itemId, positionTicks = positionTicks, failed = false)
                 )
             } catch (_: Exception) {
-                database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+                database.setUserDataToBeSynced(userId, itemId, true)
             }
         }
     }
@@ -1068,7 +1273,8 @@ class JellyfinRepositoryImpl(
     ) {
         Timber.d("Posting progress of $itemId, position: $positionTicks")
         withContext(Dispatchers.IO) {
-            database.setPlaybackPositionTicks(itemId, jellyfinApi.userId!!, positionTicks)
+            val userId = resolveUserIdOrNull() ?: return@withContext
+            database.setPlaybackPositionTicks(itemId, userId, positionTicks)
             try {
                 jellyfinApi.sessionApi.reportPlaybackProgress(
                     PlaybackProgressInfo(
@@ -1083,52 +1289,56 @@ class JellyfinRepositoryImpl(
                     )
                 )
             } catch (_: Exception) {
-                database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+                database.setUserDataToBeSynced(userId, itemId, true)
             }
         }
     }
 
     override suspend fun markAsFavorite(itemId: UUID) {
         withContext(Dispatchers.IO) {
-            database.setFavorite(jellyfinApi.userId!!, itemId, true)
+            val userId = resolveUserIdOrNull() ?: return@withContext
+            database.setFavorite(userId, itemId, true)
             try {
                 jellyfinApi.userDataApi.markFavoriteItem(itemId)
             } catch (_: Exception) {
-                database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+                database.setUserDataToBeSynced(userId, itemId, true)
             }
         }
     }
 
     override suspend fun unmarkAsFavorite(itemId: UUID) {
         withContext(Dispatchers.IO) {
-            database.setFavorite(jellyfinApi.userId!!, itemId, false)
+            val userId = resolveUserIdOrNull() ?: return@withContext
+            database.setFavorite(userId, itemId, false)
             try {
                 jellyfinApi.userDataApi.unmarkFavoriteItem(itemId)
             } catch (_: Exception) {
-                database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+                database.setUserDataToBeSynced(userId, itemId, true)
             }
         }
     }
 
     override suspend fun markAsPlayed(itemId: UUID) {
         withContext(Dispatchers.IO) {
-            database.setPlayed(jellyfinApi.userId!!, itemId, true)
+            val userId = resolveUserIdOrNull() ?: return@withContext
+            database.setPlayed(userId, itemId, true)
             cacheEvictionBus?.requestEviction(itemId)
             try {
                 jellyfinApi.userDataApi.markPlayedItem(itemId)
             } catch (_: Exception) {
-                database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+                database.setUserDataToBeSynced(userId, itemId, true)
             }
         }
     }
 
     override suspend fun markAsUnplayed(itemId: UUID) {
         withContext(Dispatchers.IO) {
-            database.setPlayed(jellyfinApi.userId!!, itemId, false)
+            val userId = resolveUserIdOrNull() ?: return@withContext
+            database.setPlayed(userId, itemId, false)
             try {
                 jellyfinApi.userDataApi.markUnplayedItem(itemId)
             } catch (_: Exception) {
-                database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+                database.setUserDataToBeSynced(userId, itemId, true)
             }
         }
     }
@@ -1148,23 +1358,77 @@ class JellyfinRepositoryImpl(
         }
     }
 
-    override suspend fun getUserConfiguration(): UserConfiguration =
-        withContext(Dispatchers.IO) { jellyfinApi.userApi.getCurrentUser().content.configuration!! }
+    override suspend fun getUserConfiguration(): UserConfiguration? =
+        withContext(Dispatchers.IO) { jellyfinApi.userApi.getCurrentUser().content.configuration }
 
     override suspend fun getDownloads(): List<JellyxItem> =
         withContext(Dispatchers.IO) {
+            val serverId =
+                appPreferences.getValue(appPreferences.currentServer)
+                    ?: return@withContext emptyList()
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
+
+            suspend fun hasDownloadSource(itemId: UUID): Boolean {
+                return database.getSources(itemId).any { source ->
+                    source.path.endsWith(".download") ||
+                        File(source.path).let { file -> file.exists() && file.length() > 0L }
+                }
+            }
+
             val items = mutableListOf<JellyxItem>()
             items.addAll(
                 database
-                    .getMoviesByServerId(appPreferences.getValue(appPreferences.currentServer)!!)
-                    .map { it.toJellyxMovie(database, jellyfinApi.userId!!) }
+                    .getMoviesByServerId(serverId)
+                    .filter { hasDownloadSource(it.id) }
+                    .map { it.toJellyxMovie(database, userId) }
             )
             items.addAll(
                 database
-                    .getShowsByServerId(appPreferences.getValue(appPreferences.currentServer)!!)
-                    .map { it.toJellyxShow(database, jellyfinApi.userId!!) }
+                    .getShowsByServerId(serverId)
+                    .filter { show ->
+                        database.getEpisodesByShowId(show.id).any { episode ->
+                            hasDownloadSource(episode.id)
+                        }
+                    }
+                    .map { it.toJellyxShow(database, userId) }
             )
             items
+        }
+
+    private fun isCompletedLocalSource(source: JellyxSource): Boolean =
+        source.type == JellyxSourceType.LOCAL &&
+            !source.path.endsWith(".download") &&
+            source.size > 0L
+
+    override suspend fun getLocalMediaSources(itemId: UUID): List<JellyxSource> =
+        withContext(Dispatchers.IO) {
+            database
+                .getSources(itemId)
+                .map { it.toJellyxSource(database) }
+                .filter(::isCompletedLocalSource)
+        }
+
+    override suspend fun getLocalMovie(itemId: UUID): JellyxMovie? =
+        withContext(Dispatchers.IO) {
+            if (getLocalMediaSources(itemId).isEmpty()) return@withContext null
+            val userId = resolveUserIdOrNull() ?: return@withContext null
+            database.getMovieOrNull(itemId)?.toJellyxMovie(database, userId)
+        }
+
+    override suspend fun getLocalEpisode(itemId: UUID): JellyxEpisode? =
+        withContext(Dispatchers.IO) {
+            if (getLocalMediaSources(itemId).isEmpty()) return@withContext null
+            val userId = resolveUserIdOrNull() ?: return@withContext null
+            database.getEpisodeOrNull(itemId)?.toJellyxEpisode(database, userId)
+        }
+
+    override suspend fun getLocalSeasonEpisodes(seasonId: UUID): List<JellyxEpisode> =
+        withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
+            database
+                .getEpisodesBySeasonId(seasonId)
+                .map { it.toJellyxEpisode(database, userId) }
+                .filter { episode -> episode.sources.any(::isCompletedLocalSource) }
         }
 
     override suspend fun getLiveTvChannels(): List<JellyxChannel> =
@@ -1212,11 +1476,11 @@ class JellyfinRepositoryImpl(
                                         .content
                                         .items
                                         .map { it.toJellyxProgram() }
-                                        .filter { it.channelId != null }
+                                        .mapNotNull { prog -> prog.channelId?.let { it to prog } }
                                 }
                                 .getOrDefault(emptyList())
                         }
-                        .groupBy { it.channelId!! }
+                        .groupBy({ it.first }, { it.second })
                 }
 
             rawChannels
@@ -1375,10 +1639,15 @@ class JellyfinRepositoryImpl(
     }
 
     override fun getUserId(): UUID {
-        return jellyfinApi.userId!!
+        return jellyfinApi.userId
+            ?: throw IllegalStateException("No active Jellyfin user session")
     }
 
     companion object {
         private const val STUDIOS_CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val STUDIOS_PAGE_SIZE = 500
+        private const val MAX_STUDIO_PAGES = 40
+        private const val ITEMS_PAGE_SIZE = 250
+        private const val MAX_ITEM_PAGES = 100
     }
 }

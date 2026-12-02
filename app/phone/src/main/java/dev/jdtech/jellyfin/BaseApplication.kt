@@ -22,6 +22,7 @@ import coil3.request.crossfade
 import coil3.svg.SvgDecoder
 import com.google.android.material.color.DynamicColors
 import dagger.hilt.android.HiltAndroidApp
+import dev.jdtech.jellyfin.logging.JellyxDiagnosticLogger
 import dev.jdtech.jellyfin.settings.domain.AppPreferences
 import dev.jdtech.jellyfin.work.MpvCleanupWorker
 import dev.jdtech.jellyfin.work.SyncWorker
@@ -46,6 +47,7 @@ class BaseApplication : Application(), Configuration.Provider, SingletonImageLoa
         if (BuildConfig.DEBUG) {
             Timber.plant(Timber.DebugTree())
         }
+        JellyxDiagnosticLogger.install(this, BuildConfig.DEBUG, "mobile")
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             val mode =
@@ -87,7 +89,9 @@ class BaseApplication : Application(), Configuration.Provider, SingletonImageLoa
                 DiskCache.Builder()
                     .directory(context.cacheDir.resolve("image_cache").toOkioPath())
                     .maxSizeBytes(
-                        appPreferences.getValue(appPreferences.imageCacheSize) * 1024L * 1024
+                        appPreferences
+                            .getValue(appPreferences.imageCacheSize)
+                            .coerceAtLeast(10) * 1024L * 1024L
                     )
                     .build()
             }

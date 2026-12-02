@@ -159,12 +159,19 @@ fun NavigationRoot(
     val navigator = remember(navigationState) { Navigator(navigationState) }
 
     // The entry decorators hold the per-entry SavedState and ViewModel stores. They must be
-    // hoisted as well, otherwise the retained state would be discarded when switching modes.
-    val saveableStateHolderDecorator = rememberSaveableStateHolderNavEntryDecorator<NavKey>()
-    val viewModelStoreDecorator = rememberViewModelStoreNavEntryDecorator<NavKey>()
-    val entryDecorators =
-        remember(saveableStateHolderDecorator, viewModelStoreDecorator) {
-            listOf(saveableStateHolderDecorator, viewModelStoreDecorator)
+    // hoisted per mode so switching between Setup and Main never collides on shared keys
+    // (e.g., UsersRoute/ServersRoute) in SaveableStateHolderImpl.
+    val mainSaveableStateHolderDecorator = rememberSaveableStateHolderNavEntryDecorator<NavKey>()
+    val mainViewModelStoreDecorator = rememberViewModelStoreNavEntryDecorator<NavKey>()
+    val mainEntryDecorators =
+        remember(mainSaveableStateHolderDecorator, mainViewModelStoreDecorator) {
+            listOf(mainSaveableStateHolderDecorator, mainViewModelStoreDecorator)
+        }
+    val setupSaveableStateHolderDecorator = rememberSaveableStateHolderNavEntryDecorator<NavKey>()
+    val setupViewModelStoreDecorator = rememberViewModelStoreNavEntryDecorator<NavKey>()
+    val setupEntryDecorators =
+        remember(setupSaveableStateHolderDecorator, setupViewModelStoreDecorator) {
+            listOf(setupSaveableStateHolderDecorator, setupViewModelStoreDecorator)
         }
 
     // Exposed as a state object (rather than a plain value) so the entry content closures, which
@@ -205,7 +212,7 @@ fun NavigationRoot(
             MainNavigation(
                 navigationState = navigationState,
                 navigator = navigator,
-                entryDecorators = entryDecorators,
+                entryDecorators = mainEntryDecorators,
                 isOfflineMode = LocalOfflineMode.current,
                 searchExpanded = searchExpanded,
                 permissionViewModel = permissionViewModel,
@@ -215,7 +222,7 @@ fun NavigationRoot(
     } else {
         SetupNavigation(
             backStack = setupBackStack,
-            entryDecorators = entryDecorators,
+            entryDecorators = setupEntryDecorators,
             permissionViewModel = permissionViewModel,
             permissionApplicable = permissionState.currentRequest != null,
         )
@@ -449,23 +456,23 @@ private fun EntryProviderScope<NavKey>.setupEntries(
                 dropUnlessResumed {
                     // Pop the permission entry so back from Servers returns to Welcome.
                     goBack()
-                    navigate(ServersRoute)
+                    navigateOrReuse(ServersRoute)
                 },
         )
     }
     entry<ServersRoute> {
         ServersScreen(
-            navigateToUsers = dropUnlessResumed { navigate(UsersRoute) },
+            navigateToUsers = dropUnlessResumed { navigateOrReuse(UsersRoute) },
             navigateToAddresses =
                 resumedAction { serverId -> navigate(ServerAddressesRoute(serverId)) },
-            onAddClick = dropUnlessResumed { navigate(AddServerRoute) },
+            onAddClick = dropUnlessResumed { navigateOrReuse(AddServerRoute) },
             onBackClick = dropUnlessResumed { goBack() },
             showBack = showBack,
         )
     }
     entry<AddServerRoute> {
         AddServerScreen(
-            onSuccess = dropUnlessResumed { navigate(UsersRoute) },
+            onSuccess = dropUnlessResumed { navigateOrReuse(UsersRoute) },
             onBackClick = dropUnlessResumed { goBack() },
         )
     }
@@ -696,8 +703,8 @@ private fun EntryProviderScope<NavKey>.mainEntries(
                 resumedAction { filePath ->
                     navigator.navigate(SettingsFileEditRoute(filePath = filePath))
                 },
-            navigateToServers = dropUnlessResumed { navigator.navigate(ServersRoute) },
-            navigateToUsers = dropUnlessResumed { navigator.navigate(UsersRoute) },
+            navigateToServers = dropUnlessResumed { navigator.navigateOrReuse(ServersRoute) },
+            navigateToUsers = dropUnlessResumed { navigator.navigateOrReuse(UsersRoute) },
             navigateToAbout = dropUnlessResumed { navigator.navigate(AboutRoute) },
             navigateBack = dropUnlessResumed { navigator.goBack() },
         )

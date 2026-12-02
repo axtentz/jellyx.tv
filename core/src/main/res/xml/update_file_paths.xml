@@ -3,5 +3,11 @@
     <cache-path
         name="updates"
         path="updates/" />
+    <external-files-path
+        name="diagnostic_logs"
+        path="logs/" />
+    <files-path
+        name="diagnostic_logs_internal"
+        path="logs/" />
 </paths>
 

@@ -297,8 +297,63 @@ object StreamingPlatformCatalog {
             .map { (id, _) -> id }
             .distinct()
 
+    fun matchTagNames(
+        spec: StreamingPlatformSpec,
+        serverTags: Collection<String>,
+    ): List<String> =
+        serverTags
+            .filter { tag -> matchesPlatformTokenizedName(spec, tag) }
+            .distinct()
+
+    fun matchesContainerName(spec: StreamingPlatformSpec, containerName: String): Boolean =
+        matchesPlatformTokenizedName(spec, containerName)
+
+    private fun matchesPlatformTokenizedName(
+        spec: StreamingPlatformSpec,
+        rawName: String,
+    ): Boolean {
+        val normalized = normalize(rawName)
+        if (normalized.isEmpty()) return false
+        if (spec.excludedStudioTokens.any { token -> normalized.contains(normalize(token)) }) {
+            return false
+        }
+        val exactMatch =
+            normalize(spec.displayLabel) == normalized ||
+                spec.tagNames.any { normalize(it) == normalized } ||
+                spec.queryAliases.any { normalize(it) == normalized } ||
+                spec.exactStudioNames.any { normalize(it) == normalized }
+        if (exactMatch) return true
+
+        val wholePhraseTokens = buildSet {
+            spec.studioContainsTokens
+                .map(::normalize)
+                .filterTo(this) { it !in AMBIGUOUS_SINGLE_WORD_TOKENS }
+            spec.queryAliases
+                .map(::normalize)
+                .filterTo(this) { it.length >= 4 && it !in AMBIGUOUS_SINGLE_WORD_TOKENS }
+            addAll(EXTRA_PLATFORM_CONTAINS_PHRASES[spec.id].orEmpty())
+        }
+        return wholePhraseTokens.any { token -> containsWholePhrase(normalized, token) }
+    }
+
     private fun normalize(value: String): String =
         value.trim().lowercase(Locale.ROOT).replace(WHITESPACE_REGEX, " ")
+
+    private val AMBIGUOUS_SINGLE_WORD_TOKENS = setOf("max", "amazon", "apple", "prime")
+
+    private val EXTRA_PLATFORM_CONTAINS_PHRASES =
+        mapOf(
+            "prime" to
+                setOf(
+                    "amazon original",
+                    "amazon originals",
+                    "amazon studios",
+                    "amazon mgm",
+                    "prime original",
+                    "prime originals",
+                ),
+            "apple" to setOf("apple originals"),
+        )
 
     private val WHITESPACE_REGEX = Regex("\\s+")
 }

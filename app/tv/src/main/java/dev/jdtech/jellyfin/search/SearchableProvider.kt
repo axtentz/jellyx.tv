@@ -19,6 +19,7 @@ import dev.jdtech.jellyfin.repository.JellyfinRepository
 import dev.jdtech.jellyfin.utils.TvVoiceIntentParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 
 class SearchableProvider : ContentProvider() {
@@ -62,7 +63,11 @@ class SearchableProvider : ContentProvider() {
 
         val items =
             runBlocking(Dispatchers.IO) {
-                runCatching { repository.getSearchItems(searchQuery) }
+                runCatching {
+                        withTimeoutOrNull(1_800L) {
+                            repository.getQuickSearchItems(searchQuery, limit = 20)
+                        } ?: emptyList()
+                    }
                     .onFailure { Timber.w(it, "SearchableProvider: search failed for %s", searchQuery) }
                     .getOrDefault(emptyList())
             }
@@ -95,7 +100,7 @@ class SearchableProvider : ContentProvider() {
                     posterUri,
                     "video/mp4",
                     Intent.ACTION_VIEW,
-                    "jellyx://item/$kind/$targetId",
+                    "$kind/$targetId",
                     productionYear,
                     durationMs,
                 ),
@@ -127,7 +132,7 @@ class SearchableProvider : ContentProvider() {
                 SearchManager.SUGGEST_COLUMN_RESULT_CARD_IMAGE,
                 SearchManager.SUGGEST_COLUMN_CONTENT_TYPE,
                 SearchManager.SUGGEST_COLUMN_INTENT_ACTION,
-                SearchManager.SUGGEST_COLUMN_INTENT_DATA,
+                SearchManager.SUGGEST_COLUMN_INTENT_DATA_ID,
                 SearchManager.SUGGEST_COLUMN_PRODUCTION_YEAR,
                 SearchManager.SUGGEST_COLUMN_DURATION,
             )

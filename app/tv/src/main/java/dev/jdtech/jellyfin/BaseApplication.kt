@@ -16,6 +16,7 @@ import coil3.request.CachePolicy
 import coil3.request.crossfade
 import coil3.svg.SvgDecoder
 import dagger.hilt.android.HiltAndroidApp
+import dev.jdtech.jellyfin.logging.JellyxDiagnosticLogger
 import dev.jdtech.jellyfin.settings.domain.AppPreferences
 import dev.jdtech.jellyfin.work.UpdateCheckWorker
 import javax.inject.Inject
@@ -35,6 +36,7 @@ class BaseApplication : Application(), Configuration.Provider, SingletonImageLoa
         super.onCreate()
         if (BuildConfig.DEBUG) {
             Timber.plant(Timber.DebugTree())
+            JellyxDiagnosticLogger.install(this, BuildConfig.DEBUG, "tv")
         }
         runCatching {
             UpdateCheckWorker.schedulePeriodicCheck(WorkManager.getInstance(applicationContext))
@@ -76,7 +78,7 @@ class BaseApplication : Application(), Configuration.Provider, SingletonImageLoa
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= TRIM_MEMORY_COMPLETE) {
             runCatching { SingletonImageLoader.get(this).memoryCache?.clear() }
         }
     }

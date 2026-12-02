@@ -1,7 +1,10 @@
 package dev.jdtech.jellyfin.core.presentation.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,10 +22,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -33,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.jdtech.jellyfin.core.R as CoreR
+import kotlinx.coroutines.delay
 
 @Composable
 fun ConcurrentScreenAlertDialog(
@@ -40,12 +46,27 @@ fun ConcurrentScreenAlertDialog(
     message: String,
     isBlocking: Boolean = true,
     confirmLabel: String = if (isBlocking) "Entendido · Salir" else "Entendido",
+    timeoutMs: Long? = null,
     onDismiss: () -> Unit,
 ) {
     val confirmFocusRequester = remember { FocusRequester() }
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
 
     LaunchedEffect(Unit) {
-        runCatching { confirmFocusRequester.requestFocus() }
+        delay(100L)
+        val requested = runCatching { confirmFocusRequester.requestFocus(); true }.getOrDefault(false)
+        if (!requested || !isFocused) {
+            delay(250L)
+            runCatching { confirmFocusRequester.requestFocus() }
+        }
+    }
+
+    if (!isBlocking && timeoutMs != null && timeoutMs > 0L) {
+        LaunchedEffect(timeoutMs, isBlocking) {
+            delay(timeoutMs.coerceIn(2_000L, 60_000L))
+            onDismiss()
+        }
     }
 
     Dialog(
@@ -112,7 +133,12 @@ fun ConcurrentScreenAlertDialog(
 
             Button(
                 onClick = onDismiss,
-                modifier = Modifier.fillMaxWidth().focusRequester(confirmFocusRequester),
+                interactionSource = interactionSource,
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .focusRequester(confirmFocusRequester)
+                        .scale(if (isFocused) 1.04f else 1f),
+                border = if (isFocused) BorderStroke(3.dp, Color.White) else null,
                 colors =
                     ButtonDefaults.buttonColors(
                         containerColor = Color(0xFFF59E0B),

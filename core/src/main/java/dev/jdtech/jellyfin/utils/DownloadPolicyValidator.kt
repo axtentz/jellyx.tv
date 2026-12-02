@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.os.StatFs
 import dev.jdtech.jellyfin.models.JellyxItem
 import dev.jdtech.jellyfin.models.JellyxSource
+import dev.jdtech.jellyfin.models.JellyxSourceType
 import java.io.File
 import org.jellyfin.sdk.model.api.MediaStreamType
 
@@ -48,10 +49,11 @@ object DownloadPolicyValidator {
     }
 
     fun select1080pSdrSourceForDownload(sources: List<JellyxSource>): JellyxSource? {
-        if (sources.isEmpty()) return null
+        val remoteSources = sources.filter { it.type == JellyxSourceType.REMOTE }
+        if (remoteSources.isEmpty()) return null
 
         val ranked =
-            sources.sortedWith(
+            remoteSources.sortedWith(
                 compareByDescending<JellyxSource> { isSdrSource(it) }
                     .thenByDescending { is1080pOrLower(it) }
                     .thenByDescending { videoHeight(it) in 720..1080 }

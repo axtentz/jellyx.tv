@@ -86,6 +86,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerControlView
 import androidx.media3.ui.PlayerView
@@ -103,6 +104,7 @@ import dev.jdtech.jellyfin.models.JellyxEpisode
 import dev.jdtech.jellyfin.models.JellyxItem
 import dev.jdtech.jellyfin.models.JellyxShow
 import dev.jdtech.jellyfin.player.local.R as PlayerLocalR
+import dev.jdtech.jellyfin.player.local.mpv.MPVPlayer
 import dev.jdtech.jellyfin.player.local.presentation.PlayerEvents
 import dev.jdtech.jellyfin.player.local.presentation.PlayerViewModel
 import dev.jdtech.jellyfin.presentation.player.SpeedSelectionDialogFragment
@@ -111,6 +113,7 @@ import dev.jdtech.jellyfin.presentation.theme.JellyxTheme
 import dev.jdtech.jellyfin.settings.domain.AppPreferences
 import dev.jdtech.jellyfin.utils.PipParamsHelper
 import dev.jdtech.jellyfin.utils.PlayerGestureHelper
+import dev.jdtech.jellyfin.utils.PlayerGestureMath
 import dev.jdtech.jellyfin.utils.PreviewScrubListener
 import org.jellyfin.sdk.model.api.BaseItemKind
 import java.time.Instant
@@ -136,6 +139,7 @@ class PlayerActivity : BasePlayerActivity() {
     private var previewScrubListener: PreviewScrubListener? = null
     private var liveTvOverlayComposeView: ComposeView? = null
     private var playbackEndedComposeView: ComposeView? = null
+    private var concurrentAlertComposeView: ComposeView? = null
     private var wasZoom: Boolean = false
     private val isControllerVisibleState = mutableStateOf(false)
     private val showLiveChannelDrawerState = mutableStateOf(false)
@@ -185,9 +189,14 @@ class PlayerActivity : BasePlayerActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val itemId = UUID.fromString(intent.extras!!.getString("itemId"))
-        val itemKind = intent.extras!!.getString("itemKind")
-        val startFromBeginning = intent.extras!!.getBoolean("startFromBeginning")
+        val rawItemId = intent.extras?.getString("itemId")
+        val itemId = rawItemId?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+        if (itemId == null) {
+            finish()
+            return
+        }
+        val itemKind = intent.extras?.getString("itemKind")
+        val startFromBeginning = intent.extras?.getBoolean("startFromBeginning") ?: false
 
         binding = ActivityPlayerBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -374,18 +383,6 @@ class PlayerActivity : BasePlayerActivity() {
                                     onDismiss = { showEpisodesDrawerState.value = false },
                                 )
                             }
-
-                            // 6. Amber Concurrent Screen / Session Block Warning
-                            state.concurrentSessionAlert?.let { alert ->
-                                ConcurrentScreenAlertDialog(
-                                    header = alert.header,
-                                    message = alert.text,
-                                    isBlocking =
-                                        alert.isConcurrentStreamBlock ||
-                                            state.isPlaybackBlockedByLimit,
-                                    onDismiss = { viewModel.dismissConcurrentSessionAlert() },
-                                )
-                            }
                         }
                     }
                 }
@@ -426,7 +423,6 @@ class PlayerActivity : BasePlayerActivity() {
                                             putExtra("startFromBeginning", false)
                                         }
                                     startActivity(nextIntent)
-                                    finishPlayback()
                                 },
                             )
                         }
@@ -442,7 +438,43 @@ class PlayerActivity : BasePlayerActivity() {
             ),
         )
 
+        val concurrentAlertView =
+            ComposeView(this).apply {
+                setContent {
+                    JellyxTheme {
+                        val state by viewModel.uiState.collectAsState()
+                        state.concurrentSessionAlert?.let { alert ->
+                            ConcurrentScreenAlertDialog(
+                                header = alert.header,
+                                message = alert.text,
+                                isBlocking =
+                                    alert.isConcurrentStreamBlock ||
+                                        state.isPlaybackBlockedByLimit,
+                                timeoutMs = alert.timeoutMs,
+                                onDismiss = { viewModel.dismissConcurrentSessionAlert() },
+                            )
+                        }
+                    }
+                }
+            }
+        concurrentAlertComposeView = concurrentAlertView
+        (binding.root as? ViewGroup)?.addView(
+            concurrentAlertView,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        val initialZoomEnabled =
+            appPreferences.getValue(appPreferences.playerGesturesStartMaximized)
         binding.playerView.player = viewModel.player
+        binding.playerView.resizeMode =
+            PlayerGestureMath.resolveResizeMode(
+                isMpvPlayer = viewModel.player is MPVPlayer,
+                isZoomEnabled = initialZoomEnabled,
+            )
+        (viewModel.player as? MPVPlayer)?.updateZoomMode(initialZoomEnabled)
         viewModel.player.addListener(playerUiListener)
         isBufferingState.value =
             viewModel.player.playbackState == Player.STATE_BUFFERING ||
@@ -706,7 +738,28 @@ class PlayerActivity : BasePlayerActivity() {
                             }
 
                             // File Loaded
-                            if (fileLoaded) {
+                            val isBlocked =
+                                isPlaybackBlockedByLimit ||
+                                    concurrentSessionAlert?.isConcurrentStreamBlock == true
+                            if (isBlocked) {
+                                releaseMediaSession()
+                                binding.playerView.useController = false
+                                binding.playerView.hideController()
+                                showLiveChannelDrawerState.value = false
+                                showEpisodesDrawerState.value = false
+                                skipSegmentButton.isVisible = false
+                                audioButton.isEnabled = false
+                                audioButton.imageAlpha = 75
+                                lockButton.isEnabled = false
+                                lockButton.imageAlpha = 75
+                                subtitleButton.isEnabled = false
+                                subtitleButton.imageAlpha = 75
+                                speedButton.isEnabled = false
+                                speedButton.imageAlpha = 75
+                                pipButton.isEnabled = false
+                                pipButton.imageAlpha = 75
+                                updatePipParams(isPlaying = false)
+                            } else if (fileLoaded) {
                                 audioButton.isEnabled = true
                                 audioButton.imageAlpha = 255
                                 lockButton.isEnabled = true
@@ -730,11 +783,28 @@ class PlayerActivity : BasePlayerActivity() {
                                 binding.playerView.player?.removeListener(playerUiListener)
                                 binding.playerView.player = event.newPlayer
                                 event.newPlayer.addListener(playerUiListener)
-                                updateMediaSessionPlayer(event.newPlayer)
+                                if (
+                                    !viewModel.uiState.value.isPlaybackBlockedByLimit &&
+                                        viewModel.uiState.value.concurrentSessionAlert
+                                            ?.isConcurrentStreamBlock != true
+                                ) {
+                                    updateMediaSessionPlayer(event.newPlayer)
+                                } else {
+                                    releaseMediaSession()
+                                }
                                 previewScrubListener?.updatePlayer(event.newPlayer)
-                                playerGestureHelper?.updateZoomMode(
-                                    playerGestureHelper?.isZoomEnabled == true
-                                )
+                                val zoomEnabled =
+                                    playerGestureHelper?.isZoomEnabled
+                                        ?: appPreferences.getValue(
+                                            appPreferences.playerGesturesStartMaximized
+                                        )
+                                binding.playerView.resizeMode =
+                                    PlayerGestureMath.resolveResizeMode(
+                                        isMpvPlayer = event.newPlayer is MPVPlayer,
+                                        isZoomEnabled = zoomEnabled,
+                                    )
+                                playerGestureHelper?.updateZoomMode(zoomEnabled)
+                                (event.newPlayer as? MPVPlayer)?.updateZoomMode(zoomEnabled)
                                 isBufferingState.value =
                                     event.newPlayer.playbackState == Player.STATE_BUFFERING
                                 updatePipParams()
@@ -866,9 +936,10 @@ class PlayerActivity : BasePlayerActivity() {
 
         if (appPreferences.getValue(appPreferences.playerTrickplay)) {
             val imagePreview = binding.playerView.findViewById<ImageView>(R.id.image_preview)
-            previewScrubListener = PreviewScrubListener(imagePreview, timeBar, viewModel.player)
+            val listener = PreviewScrubListener(imagePreview, timeBar, viewModel.player)
+            previewScrubListener = listener
 
-            timeBar.addListener(previewScrubListener!!)
+            timeBar.addListener(listener)
         }
 
         viewModel.initializePlayer(
@@ -885,9 +956,10 @@ class PlayerActivity : BasePlayerActivity() {
         showLiveChannelDrawerState.value = false
         showEpisodesDrawerState.value = false
 
-        val itemId = UUID.fromString(intent.extras!!.getString("itemId"))
-        val itemKind = intent.extras!!.getString("itemKind")
-        val startFromBeginning = intent.extras!!.getBoolean("startFromBeginning")
+        val rawItemId = intent.extras?.getString("itemId") ?: return
+        val itemId = runCatching { UUID.fromString(rawItemId) }.getOrNull() ?: return
+        val itemKind = intent.extras?.getString("itemKind")
+        val startFromBeginning = intent.extras?.getBoolean("startFromBeginning") ?: false
 
         viewModel.initializePlayer(
             itemId = itemId,
@@ -898,8 +970,13 @@ class PlayerActivity : BasePlayerActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        val state = viewModel.uiState.value
+        val isBlocked =
+            state.isPlaybackBlockedByLimit ||
+                state.concurrentSessionAlert?.isConcurrentStreamBlock == true
         if (
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+            !isBlocked &&
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
                 appPreferences.getValue(appPreferences.playerPipGesture) &&
                 viewModel.player.isPlaying &&
                 !isControlsLocked
@@ -979,7 +1056,11 @@ class PlayerActivity : BasePlayerActivity() {
         enableAutoEnter: Boolean =
             appPreferences.getValue(appPreferences.playerPipGesture) &&
                 viewModel.player.isPlaying &&
-                !isControlsLocked
+                !isControlsLocked &&
+                !viewModel.uiState.value.isPlaybackBlockedByLimit,
+        clearActions: Boolean =
+            viewModel.uiState.value.isPlaybackBlockedByLimit ||
+                viewModel.uiState.value.concurrentSessionAlert?.isConcurrentStreamBlock == true,
     ): PictureInPictureParams {
         val videoSize = binding.playerView.player?.videoSize ?: VideoSize.UNKNOWN
         val geometry =
@@ -1006,8 +1087,12 @@ class PlayerActivity : BasePlayerActivity() {
             )
         }
 
+        if (clearActions) {
+            builder.setActions(emptyList())
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setAutoEnterEnabled(enableAutoEnter)
+            builder.setAutoEnterEnabled(enableAutoEnter && !clearActions)
             builder.setSeamlessResizeEnabled(true)
         }
 
@@ -1018,16 +1103,32 @@ class PlayerActivity : BasePlayerActivity() {
         if (!isPipSupported || isFinishing || isDestroyed || !::binding.isInitialized) {
             return
         }
+        val state = viewModel.uiState.value
+        val isBlocked =
+            state.isPlaybackBlockedByLimit ||
+                state.concurrentSessionAlert?.isConcurrentStreamBlock == true
         val autoEnter =
-            appPreferences.getValue(appPreferences.playerPipGesture) &&
+            !isBlocked &&
+                appPreferences.getValue(appPreferences.playerPipGesture) &&
                 isPlaying &&
                 !isControlsLocked
-        runCatching { setPictureInPictureParams(pipParams(enableAutoEnter = autoEnter)) }
+        runCatching {
+                setPictureInPictureParams(
+                    pipParams(enableAutoEnter = autoEnter, clearActions = isBlocked)
+                )
+            }
             .onFailure { Timber.w(it, "Failed to update PiP params") }
     }
 
     private fun pictureInPicture() {
-        if (!isPipSupported || isFinishing || isDestroyed) {
+        val state = viewModel.uiState.value
+        if (
+            !isPipSupported ||
+                isFinishing ||
+                isDestroyed ||
+                state.isPlaybackBlockedByLimit ||
+                state.concurrentSessionAlert?.isConcurrentStreamBlock == true
+        ) {
             return
         }
 
@@ -1063,10 +1164,16 @@ class PlayerActivity : BasePlayerActivity() {
             }
 
             false -> {
-                binding.playerView.useController = true
+                val state = viewModel.uiState.value
+                val isBlocked =
+                    state.isPlaybackBlockedByLimit ||
+                        state.concurrentSessionAlert?.isConcurrentStreamBlock == true
+                binding.playerView.useController = !isBlocked
+                if (isBlocked) {
+                    binding.playerView.hideController()
+                }
                 playerGestureHelper?.updateZoomMode(wasZoom)
                 updateSkipSegmentButton()
-                val state = viewModel.uiState.value
                 playbackEndedComposeView?.isVisible =
                     state.playbackEnded && state.similarItems.isNotEmpty()
                 updatePipParams()

@@ -79,7 +79,9 @@ suspend fun BaseItemDto.toJellyxEpisode(
             trickplayInfo =
                 trickplay
                     ?.mapNotNull { (width, info) ->
-                        info?.get(info.keys.max())?.toJellyxTrickplayInfo()?.let { width to it }
+                        info?.keys?.maxOrNull()?.let { maxWidth ->
+                            info[maxWidth]?.toJellyxTrickplayInfo()?.let { width to it }
+                        }
                     }
                     ?.toMap(),
         )

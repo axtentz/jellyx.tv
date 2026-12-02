@@ -15,6 +15,7 @@ import dev.jdtech.jellyfin.models.JellyxSeason
 import dev.jdtech.jellyfin.models.JellyxSegment
 import dev.jdtech.jellyfin.models.JellyxShow
 import dev.jdtech.jellyfin.models.JellyxSource
+import dev.jdtech.jellyfin.models.JellyxSourceType
 import dev.jdtech.jellyfin.models.SortBy
 import dev.jdtech.jellyfin.models.SortOrder
 import dev.jdtech.jellyfin.models.StreamingPlatformCatalog
@@ -29,6 +30,8 @@ import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.jellyfin.sdk.model.api.BaseItemDto
 import org.jellyfin.sdk.model.api.BaseItemKind
@@ -43,6 +46,16 @@ class JellyfinRepositoryOfflineImpl(
     private val appPreferences: AppPreferences,
 ) : JellyfinRepository {
 
+    private suspend fun resolveUserIdOrNull(): UUID? {
+        jellyfinApi.userId?.let { return it }
+        val serverId = appPreferences.getValue(appPreferences.currentServer) ?: return null
+        return database.getServerCurrentUser(serverId)?.id
+    }
+
+    private suspend fun resolveUserId(): UUID =
+        resolveUserIdOrNull()
+            ?: throw IllegalStateException("No offline user ID available for current server")
+
     override suspend fun getPublicSystemInfo(): PublicSystemInfo {
         throw Exception("System info not available in offline mode")
     }
@@ -53,22 +66,30 @@ class JellyfinRepositoryOfflineImpl(
 
     override suspend fun getMovie(itemId: UUID): JellyxMovie =
         withContext(Dispatchers.IO) {
-            database.getMovie(itemId).toJellyxMovie(database, jellyfinApi.userId!!)
+            val userId = resolveUserId()
+            database.getMovieOrNull(itemId)?.toJellyxMovie(database, userId)
+                ?: throw NoSuchElementException("Movie $itemId not found in offline database")
         }
 
     override suspend fun getShow(itemId: UUID): JellyxShow =
         withContext(Dispatchers.IO) {
-            database.getShow(itemId).toJellyxShow(database, jellyfinApi.userId!!)
+            val userId = resolveUserId()
+            database.getShowOrNull(itemId)?.toJellyxShow(database, userId)
+                ?: throw NoSuchElementException("Show $itemId not found in offline database")
         }
 
     override suspend fun getSeason(itemId: UUID): JellyxSeason =
         withContext(Dispatchers.IO) {
-            database.getSeason(itemId).toJellyxSeason(database, jellyfinApi.userId!!)
+            val userId = resolveUserId()
+            database.getSeasonOrNull(itemId)?.toJellyxSeason(database, userId)
+                ?: throw NoSuchElementException("Season $itemId not found in offline database")
         }
 
     override suspend fun getEpisode(itemId: UUID): JellyxEpisode =
         withContext(Dispatchers.IO) {
-            database.getEpisode(itemId).toJellyxEpisode(database, jellyfinApi.userId!!)
+            val userId = resolveUserId()
+            database.getEpisodeOrNull(itemId)?.toJellyxEpisode(database, userId)
+                ?: throw NoSuchElementException("Episode $itemId not found in offline database")
         }
 
     override suspend fun getLibraries(): List<JellyxCollection> {
@@ -98,11 +119,11 @@ class JellyfinRepositoryOfflineImpl(
         sortBy: SortBy,
         sortOrder: SortOrder,
     ): Flow<PagingData<JellyxItem>> {
-        TODO("Not yet implemented")
+        return flowOf(PagingData.empty())
     }
 
     override suspend fun getPerson(personId: UUID): JellyxPerson {
-        TODO("Not yet implemented")
+        throw NoSuchElementException("Person unavailable offline: $personId")
     }
 
     override suspend fun getPersonItems(
@@ -110,7 +131,7 @@ class JellyfinRepositoryOfflineImpl(
         includeTypes: List<BaseItemKind>?,
         recursive: Boolean,
     ): List<JellyxItem> {
-        TODO("Not yet implemented")
+        return emptyList()
     }
 
     override suspend fun getFavoriteItems(): List<JellyxItem> =
@@ -118,7 +139,7 @@ class JellyfinRepositoryOfflineImpl(
             val serverId =
                 appPreferences.getValue(appPreferences.currentServer)
                     ?: return@withContext emptyList()
-            val userId = jellyfinApi.userId ?: return@withContext emptyList()
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             val movies =
                 database
                     .getMoviesByServerId(serverId)
@@ -145,18 +166,22 @@ class JellyfinRepositoryOfflineImpl(
 
     override suspend fun getSearchItems(query: String): List<JellyxItem> {
         return withContext(Dispatchers.IO) {
+            val serverId =
+                appPreferences.getValue(appPreferences.currentServer)
+                    ?: return@withContext emptyList()
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             val movies =
                 database
-                    .searchMovies(appPreferences.getValue(appPreferences.currentServer)!!, query)
-                    .map { it.toJellyxMovie(database, jellyfinApi.userId!!) }
+                    .searchMovies(serverId, query)
+                    .map { it.toJellyxMovie(database, userId) }
             val shows =
                 database
-                    .searchShows(appPreferences.getValue(appPreferences.currentServer)!!, query)
-                    .map { it.toJellyxShow(database, jellyfinApi.userId!!) }
+                    .searchShows(serverId, query)
+                    .map { it.toJellyxShow(database, userId) }
             val episodes =
                 database
-                    .searchEpisodes(appPreferences.getValue(appPreferences.currentServer)!!, query)
-                    .map { it.toJellyxEpisode(database, jellyfinApi.userId!!) }
+                    .searchEpisodes(serverId, query)
+                    .map { it.toJellyxEpisode(database, userId) }
             movies + shows + episodes
         }
     }
@@ -178,7 +203,7 @@ class JellyfinRepositoryOfflineImpl(
             val serverId =
                 appPreferences.getValue(appPreferences.currentServer)
                     ?: return@withContext emptyList()
-            val userId = jellyfinApi.userId ?: return@withContext emptyList()
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             val movies =
                 database
                     .getMoviesByServerId(serverId)
@@ -205,8 +230,9 @@ class JellyfinRepositoryOfflineImpl(
 
     override suspend fun getSeasons(seriesId: UUID, offline: Boolean): List<JellyxSeason> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             database.getSeasonsByShowId(seriesId).map {
-                it.toJellyxSeason(database, jellyfinApi.userId!!)
+                it.toJellyxSeason(database, userId)
             }
         }
 
@@ -215,7 +241,7 @@ class JellyfinRepositoryOfflineImpl(
             val serverId =
                 appPreferences.getValue(appPreferences.currentServer)
                     ?: return@withContext emptyList()
-            val userId = jellyfinApi.userId ?: return@withContext emptyList()
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             val result = mutableListOf<JellyxEpisode>()
             val shows =
                 database
@@ -246,9 +272,10 @@ class JellyfinRepositoryOfflineImpl(
         offline: Boolean,
     ): List<JellyxEpisode> =
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
             val items =
                 database.getEpisodesBySeasonId(seasonId).map {
-                    it.toJellyxEpisode(database, jellyfinApi.userId!!)
+                    it.toJellyxEpisode(database, userId)
                 }
             if (startItemId != null) return@withContext items.dropWhile { it.id != startItemId }
             items
@@ -259,11 +286,50 @@ class JellyfinRepositoryOfflineImpl(
             database.getSources(itemId).map { it.toJellyxSource(database) }
         }
 
+    private fun isCompletedLocalSource(source: JellyxSource): Boolean =
+        source.type == JellyxSourceType.LOCAL &&
+            !source.path.endsWith(".download") &&
+            source.size > 0L
+
+    override suspend fun getLocalMediaSources(itemId: UUID): List<JellyxSource> =
+        withContext(Dispatchers.IO) {
+            database
+                .getSources(itemId)
+                .map { it.toJellyxSource(database) }
+                .filter(::isCompletedLocalSource)
+        }
+
+    override suspend fun getLocalMovie(itemId: UUID): JellyxMovie? =
+        withContext(Dispatchers.IO) {
+            if (getLocalMediaSources(itemId).isEmpty()) return@withContext null
+            val userId = resolveUserIdOrNull() ?: return@withContext null
+            database.getMovieOrNull(itemId)?.toJellyxMovie(database, userId)
+        }
+
+    override suspend fun getLocalEpisode(itemId: UUID): JellyxEpisode? =
+        withContext(Dispatchers.IO) {
+            if (getLocalMediaSources(itemId).isEmpty()) return@withContext null
+            val userId = resolveUserIdOrNull() ?: return@withContext null
+            database.getEpisodeOrNull(itemId)?.toJellyxEpisode(database, userId)
+        }
+
+    override suspend fun getLocalSeasonEpisodes(seasonId: UUID): List<JellyxEpisode> =
+        withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
+            database
+                .getEpisodesBySeasonId(seasonId)
+                .map { it.toJellyxEpisode(database, userId) }
+                .filter { episode -> episode.sources.any(::isCompletedLocalSource) }
+        }
+
     override suspend fun closeLiveStream(liveStreamId: String) = Unit
 
     override suspend fun getStreamUrl(itemId: UUID, mediaSourceId: String): String {
-        TODO("Not yet implemented")
+        return ""
     }
+
+    override suspend fun getLocalSegments(itemId: UUID): List<JellyxSegment> =
+        withContext(Dispatchers.IO) { database.getSegments(itemId).map { it.toJellyxSegment() } }
 
     override suspend fun getSegments(itemId: UUID): List<JellyxSegment> =
         withContext(Dispatchers.IO) { database.getSegments(itemId).map { it.toJellyxSegment() } }
@@ -290,21 +356,22 @@ class JellyfinRepositoryOfflineImpl(
         playedPercentage: Int,
     ) {
         withContext(Dispatchers.IO) {
+            val userId = resolveUserIdOrNull() ?: return@withContext
             when {
                 playedPercentage < 10 -> {
-                    database.setPlaybackPositionTicks(itemId, jellyfinApi.userId!!, 0)
-                    database.setPlayed(jellyfinApi.userId!!, itemId, false)
+                    database.setPlaybackPositionTicks(itemId, userId, 0)
+                    database.setPlayed(userId, itemId, false)
                 }
                 playedPercentage > 90 -> {
-                    database.setPlaybackPositionTicks(itemId, jellyfinApi.userId!!, 0)
-                    database.setPlayed(jellyfinApi.userId!!, itemId, true)
+                    database.setPlaybackPositionTicks(itemId, userId, 0)
+                    database.setPlayed(userId, itemId, true)
                 }
                 else -> {
-                    database.setPlaybackPositionTicks(itemId, jellyfinApi.userId!!, positionTicks)
-                    database.setPlayed(jellyfinApi.userId!!, itemId, false)
+                    database.setPlaybackPositionTicks(itemId, userId, positionTicks)
+                    database.setPlayed(userId, itemId, false)
                 }
             }
-            database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+            database.setUserDataToBeSynced(userId, itemId, true)
         }
     }
 
@@ -314,37 +381,42 @@ class JellyfinRepositoryOfflineImpl(
         isPaused: Boolean,
     ) {
         withContext(Dispatchers.IO) {
-            database.setPlaybackPositionTicks(itemId, jellyfinApi.userId!!, positionTicks)
-            database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+            val userId = resolveUserIdOrNull() ?: return@withContext
+            database.setPlaybackPositionTicks(itemId, userId, positionTicks)
+            database.setUserDataToBeSynced(userId, itemId, true)
         }
     }
 
     override suspend fun markAsFavorite(itemId: UUID) {
         withContext(Dispatchers.IO) {
-            database.setFavorite(jellyfinApi.userId!!, itemId, true)
-            database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+            val userId = resolveUserIdOrNull() ?: return@withContext
+            database.setFavorite(userId, itemId, true)
+            database.setUserDataToBeSynced(userId, itemId, true)
         }
     }
 
     override suspend fun unmarkAsFavorite(itemId: UUID) {
         withContext(Dispatchers.IO) {
-            database.setFavorite(jellyfinApi.userId!!, itemId, false)
-            database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+            val userId = resolveUserIdOrNull() ?: return@withContext
+            database.setFavorite(userId, itemId, false)
+            database.setUserDataToBeSynced(userId, itemId, true)
         }
     }
 
     override suspend fun markAsPlayed(itemId: UUID) {
         withContext(Dispatchers.IO) {
-            database.setPlayed(jellyfinApi.userId!!, itemId, true)
-            database.setPlaybackPositionTicks(itemId, jellyfinApi.userId!!, 0)
-            database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+            val userId = resolveUserIdOrNull() ?: return@withContext
+            database.setPlayed(userId, itemId, true)
+            database.setPlaybackPositionTicks(itemId, userId, 0)
+            database.setUserDataToBeSynced(userId, itemId, true)
         }
     }
 
     override suspend fun markAsUnplayed(itemId: UUID) {
         withContext(Dispatchers.IO) {
-            database.setPlayed(jellyfinApi.userId!!, itemId, false)
-            database.setUserDataToBeSynced(jellyfinApi.userId!!, itemId, true)
+            val userId = resolveUserIdOrNull() ?: return@withContext
+            database.setPlayed(userId, itemId, false)
+            database.setUserDataToBeSynced(userId, itemId, true)
         }
     }
 
@@ -352,9 +424,7 @@ class JellyfinRepositoryOfflineImpl(
         return ""
     }
 
-    override suspend fun updateDeviceName(name: String) {
-        TODO("Not yet implemented")
-    }
+    override suspend fun updateDeviceName(name: String) = Unit
 
     override suspend fun getUserConfiguration(): UserConfiguration? {
         return null
@@ -365,16 +435,30 @@ class JellyfinRepositoryOfflineImpl(
             val serverId =
                 appPreferences.getValue(appPreferences.currentServer)
                     ?: return@withContext emptyList()
-            val userId = jellyfinApi.userId ?: return@withContext emptyList()
+            val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
+
+            suspend fun hasDownloadSource(itemId: UUID): Boolean {
+                return database.getSources(itemId).any { source ->
+                    source.path.endsWith(".download") ||
+                        File(source.path).let { file -> file.exists() && file.length() > 0L }
+                }
+            }
+
             val items = mutableListOf<JellyxItem>()
             items.addAll(
                 database
                     .getMoviesByServerId(serverId)
+                    .filter { hasDownloadSource(it.id) }
                     .map { it.toJellyxMovie(database, userId) }
             )
             items.addAll(
                 database
                     .getShowsByServerId(serverId)
+                    .filter { show ->
+                        database.getEpisodesByShowId(show.id).any { episode ->
+                            hasDownloadSource(episode.id)
+                        }
+                    }
                     .map { it.toJellyxShow(database, userId) }
             )
             items
@@ -403,6 +487,6 @@ class JellyfinRepositoryOfflineImpl(
     override suspend fun sendSyncPlaySeek(positionMs: Long) = Unit
 
     override fun getUserId(): UUID {
-        return jellyfinApi.userId!!
+        return jellyfinApi.userId ?: runBlocking(Dispatchers.IO) { resolveUserId() }
     }
 }

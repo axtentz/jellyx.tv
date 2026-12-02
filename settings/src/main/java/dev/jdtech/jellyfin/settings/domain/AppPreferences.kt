@@ -33,7 +33,7 @@ class AppPreferences @Inject constructor(val sharedPreferences: SharedPreference
     // Player - mpv
     val playerMpv = Preference("pref_player_mpv", false)
     val playerMpvHwdec = Preference("pref_player_mpv_hwdec", "mediacodec")
-    val playerMpvVo = Preference("pref_player_mpv_vo", "gpu")
+    val playerMpvVo = Preference("pref_player_mpv_vo", "gpu-next")
     val playerMpvAo = Preference("pref_player_mpv_ao", "aaudio")
     val playerSmartMpvLiveTv = Preference("pref_player_smart_mpv_live_tv", true)
     val playerSmartMpvAssSubs = Preference("pref_player_smart_mpv_ass_subs", true)
@@ -44,7 +44,7 @@ class AppPreferences @Inject constructor(val sharedPreferences: SharedPreference
     val playerGesturesZoom = Preference("pref_player_gestures_zoom", true)
     val playerGesturesSeek = Preference("pref_player_gestures_seek", true)
     val playerGesturesSeekTrickplay = Preference("pref_player_gestures_seek_trickplay", true)
-    val playerGesturesChapterSkip = Preference("pref_player_gestures_chapter_skip", true)
+    val playerGesturesChapterSkip = Preference("pref_player_gestures_chapter_skip", false)
     val playerGesturesBrightnessRemember = Preference("pref_player_brightness_remember", true)
     val playerGesturesStartMaximized = Preference("pref_player_start_maximized", false)
 
@@ -113,6 +113,7 @@ class AppPreferences @Inject constructor(val sharedPreferences: SharedPreference
 
     // Setup
     val defaultServerSeeded = Preference("pref_default_server_seeded", false)
+    val tvLaunchOnBoot = Preference("pref_tv_launch_on_boot", false)
 
     // Auto-update
     val lastUpdateCheckEpochMs = Preference("pref_last_update_check_ms", 0L)

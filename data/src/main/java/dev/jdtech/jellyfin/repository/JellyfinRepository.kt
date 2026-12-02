@@ -69,6 +69,9 @@ interface JellyfinRepository {
 
     suspend fun getSearchItems(query: String): List<JellyxItem>
 
+    suspend fun getQuickSearchItems(query: String, limit: Int = 20): List<JellyxItem> =
+        getSearchItems(query).take(limit)
+
     suspend fun getItemsByStreamingPlatform(platformId: String): List<JellyxItem>
 
     suspend fun getSuggestions(): List<JellyxItem>
@@ -103,6 +106,16 @@ interface JellyfinRepository {
     ): List<JellyxEpisode>
 
     suspend fun getMediaSources(itemId: UUID, includePath: Boolean = false): List<JellyxSource>
+
+    suspend fun getLocalMovie(itemId: UUID): JellyxMovie? = null
+
+    suspend fun getLocalEpisode(itemId: UUID): JellyxEpisode? = null
+
+    suspend fun getLocalSeasonEpisodes(seasonId: UUID): List<JellyxEpisode> = emptyList()
+
+    suspend fun getLocalMediaSources(itemId: UUID): List<JellyxSource> = emptyList()
+
+    suspend fun getLocalSegments(itemId: UUID): List<JellyxSegment> = emptyList()
 
     suspend fun closeLiveStream(liveStreamId: String)
 

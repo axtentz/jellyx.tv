@@ -1,5 +1,6 @@
 package dev.jdtech.jellyfin.ui
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -77,6 +78,7 @@ import androidx.tv.material3.IconButton
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import coil3.compose.AsyncImage
+import dev.jdtech.jellyfin.LocalSessionRevokedActive
 import dev.jdtech.jellyfin.core.R
 import dev.jdtech.jellyfin.core.presentation.components.ConcurrentScreenAlertDialog
 import dev.jdtech.jellyfin.core.presentation.components.JellyxLoadingLogo
@@ -138,7 +140,11 @@ fun PlayerScreen(
     var mediaSession by remember { mutableStateOf<MediaSession?>(null) }
     var activePlayer by remember { mutableStateOf(viewModel.player) }
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, activePlayer) {
+    DisposableEffect(activePlayer, lifecycleOwner, uiState.isPlaybackBlockedByLimit) {
+        if (uiState.isPlaybackBlockedByLimit) {
+            runCatching { mediaSession?.release() }
+            mediaSession = null
+        }
         val observer = LifecycleEventObserver { _, event ->
             lifecycle = event
 
@@ -151,7 +157,17 @@ fun PlayerScreen(
 
                 Lifecycle.Event.ON_START -> {
                     runCatching { mediaSession?.release() }
-                    mediaSession = MediaSession.Builder(context, activePlayer).build()
+                    mediaSession =
+                        if (!uiState.isPlaybackBlockedByLimit) {
+                            runCatching {
+                                    MediaSession.Builder(context, activePlayer)
+                                        .setId("jellyx_tv_${itemId}_${System.nanoTime()}")
+                                        .build()
+                                }
+                                .getOrNull()
+                        } else {
+                            null
+                        }
                 }
 
                 else -> {}
@@ -159,11 +175,18 @@ fun PlayerScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         if (
-            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+            !uiState.isPlaybackBlockedByLimit &&
+                lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
                 mediaSession == null
         ) {
             runCatching { mediaSession?.release() }
-            mediaSession = MediaSession.Builder(context, activePlayer).build()
+            mediaSession =
+                runCatching {
+                        MediaSession.Builder(context, activePlayer)
+                            .setId("jellyx_tv_${itemId}_${System.nanoTime()}")
+                            .build()
+                    }
+                    .getOrNull()
         }
 
         onDispose {
@@ -183,6 +206,7 @@ fun PlayerScreen(
     var seekFeedbackDeltaSeconds by remember { mutableStateOf<Int?>(null) }
     var seekFeedbackTrigger by remember { mutableLongStateOf(0L) }
     var pendingSeekTargetMs by remember { mutableStateOf<Long?>(null) }
+    var pendingSeekSetAtMs by remember { mutableLongStateOf(0L) }
     var pendingSeekCommitTrigger by remember { mutableLongStateOf(0L) }
     var hasUncommittedSeek by remember { mutableStateOf(false) }
 
@@ -193,18 +217,21 @@ fun PlayerScreen(
 
     LaunchedEffect(seekFeedbackTrigger) {
         if (seekFeedbackTrigger > 0L) {
-            delay(1200)
-            seekFeedbackDeltaSeconds = null
-            pendingSeekTargetMs = null
-            hasUncommittedSeek = false
+            delay(3500)
+            if (!hasUncommittedSeek) {
+                seekFeedbackDeltaSeconds = null
+                pendingSeekTargetMs = null
+                pendingSeekSetAtMs = 0L
+            }
         }
     }
 
     LaunchedEffect(pendingSeekCommitTrigger) {
         if (pendingSeekCommitTrigger > 0L) {
-            delay(180)
+            delay(260)
             if (hasUncommittedSeek) {
                 pendingSeekTargetMs?.let { target ->
+                    pendingSeekSetAtMs = SystemClock.elapsedRealtime()
                     activePlayer.seekTo(target)
                     viewModel.notifySyncPlaySeek(target)
                 }
@@ -225,6 +252,7 @@ fun PlayerScreen(
 
     var currentPosition by remember { mutableLongStateOf(0L) }
     var isPlaying by remember { mutableStateOf(activePlayer.isPlaying) }
+    var isPlayWhenReady by remember { mutableStateOf(activePlayer.playWhenReady) }
     var isBuffering by remember { mutableStateOf(false) }
     var bufferAheadSec by remember { mutableDoubleStateOf(0.0) }
     val playerBoxFocusRequester = remember { FocusRequester() }
@@ -235,13 +263,40 @@ fun PlayerScreen(
         }
     }
 
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(5000L)
+            viewModel.updatePlaybackProgress()
+        }
+    }
+
     LaunchedEffect(activePlayer) {
         while (true) {
             delay(300)
-            if (pendingSeekTargetMs == null) {
-                currentPosition = activePlayer.currentPosition
+            val polledPos = activePlayer.currentPosition
+            val pendingTarget = pendingSeekTargetMs
+            val isPendingSeekExpired =
+                pendingTarget != null &&
+                    !hasUncommittedSeek &&
+                    pendingSeekSetAtMs > 0L &&
+                    SystemClock.elapsedRealtime() - pendingSeekSetAtMs >= 3_500L
+            if (pendingTarget == null && polledPos != C.TIME_UNSET && polledPos >= 0L) {
+                currentPosition = polledPos
+            } else if (
+                pendingTarget != null &&
+                    !hasUncommittedSeek &&
+                    activePlayer.playbackState == Player.STATE_READY &&
+                    polledPos != C.TIME_UNSET &&
+                    polledPos >= 0L &&
+                    (kotlin.math.abs(polledPos - pendingTarget) <= 2_500L || isPendingSeekExpired)
+            ) {
+                currentPosition = polledPos
+                pendingSeekTargetMs = null
+                pendingSeekSetAtMs = 0L
+                seekFeedbackDeltaSeconds = null
             }
             isPlaying = activePlayer.isPlaying
+            isPlayWhenReady = activePlayer.playWhenReady
             isBuffering = activePlayer.playbackState == Player.STATE_BUFFERING
             bufferAheadSec = viewModel.getLiveBufferAheadSec()
             if (uiState.fileLoaded && !uiState.isLiveTv) {
@@ -264,6 +319,16 @@ fun PlayerScreen(
             durationMs > 0L &&
             remainingMs in 1L..30_000L
 
+    LaunchedEffect(uiState.isPlaybackBlockedByLimit) {
+        if (uiState.isPlaybackBlockedByLimit) {
+            activeTrackSelectorType = null
+            showSyncPlayDialog = false
+            showLiveChannelDrawer = false
+            showEpisodesDrawer = false
+            videoPlayerState.hideControls()
+        }
+    }
+
     LaunchedEffect(
         videoPlayerState.controlsVisible,
         activeTrackSelectorType,
@@ -273,12 +338,19 @@ fun PlayerScreen(
         uiState.currentSegment,
         showFallbackNextEpisode,
         uiState.playbackEnded,
+        uiState.concurrentSessionAlert,
+        uiState.isPlaybackBlockedByLimit,
     ) {
-        if (showLiveChannelDrawer || showEpisodesDrawer) {
+        if (
+            showLiveChannelDrawer ||
+                showEpisodesDrawer ||
+                uiState.isPlaybackBlockedByLimit ||
+                uiState.concurrentSessionAlert?.isConcurrentStreamBlock == true
+        ) {
             videoPlayerState.hideControls()
         } else if (activeTrackSelectorType != null || showSyncPlayDialog) {
             videoPlayerState.showControls(seconds = Int.MAX_VALUE)
-        } else if (videoPlayerState.controlsVisible && isPlaying) {
+        } else if (videoPlayerState.controlsVisible && isPlayWhenReady) {
             videoPlayerState.showControls()
         } else if (
             !videoPlayerState.controlsVisible &&
@@ -288,7 +360,9 @@ fun PlayerScreen(
                 !showSyncPlayDialog &&
                 !uiState.playbackEnded &&
                 uiState.currentSegment == null &&
-                !showFallbackNextEpisode
+                !showFallbackNextEpisode &&
+                uiState.concurrentSessionAlert == null &&
+                !uiState.isPlaybackBlockedByLimit
         ) {
             runCatching { playerBoxFocusRequester.requestFocus() }
             delay(350L)
@@ -297,15 +371,23 @@ fun PlayerScreen(
     }
 
     fun performIncrementalSeek(direction: Int, repeatCount: Int) {
+        if (!activePlayer.isCurrentMediaItemSeekable) return
+        val rawCurrentPos = activePlayer.currentPosition
+        val basePos =
+            pendingSeekTargetMs
+                ?: rawCurrentPos.takeIf { it != C.TIME_UNSET && it >= 0L }
+                ?: currentPosition.takeIf { it >= 0L }
+                ?: return
         val stepMs = TvSeekKeyHelper.computeSeekStepMs(repeatCount)
-        val basePos = pendingSeekTargetMs ?: activePlayer.currentPosition.coerceAtLeast(0L)
+        val duration = activePlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
         val targetMs =
             TvSeekKeyHelper.computeNextSeekPosition(
                 basePositionMs = basePos,
                 deltaMs = direction * stepMs,
-                durationMs = activePlayer.duration,
+                durationMs = duration,
             )
         pendingSeekTargetMs = targetMs
+        pendingSeekSetAtMs = SystemClock.elapsedRealtime()
         currentPosition = targetMs
         val deltaSec = (direction * (stepMs / 1000L)).toInt()
         seekFeedbackDeltaSeconds =
@@ -317,14 +399,8 @@ fun PlayerScreen(
                 }
             }
         seekFeedbackTrigger++
-        if (repeatCount == 0) {
-            activePlayer.seekTo(targetMs)
-            viewModel.notifySyncPlaySeek(targetMs)
-            hasUncommittedSeek = false
-        } else {
-            hasUncommittedSeek = true
-            pendingSeekCommitTrigger++
-        }
+        hasUncommittedSeek = true
+        pendingSeekCommitTrigger++
     }
 
     // TODO: implement the track selection dialogs
@@ -363,12 +439,27 @@ fun PlayerScreen(
                     val keyCode = keyEvent.nativeKeyEvent.keyCode
                     val repeatCount = keyEvent.nativeKeyEvent.repeatCount
                     val action = TvSeekKeyHelper.classifyKeyCode(keyCode)
+                    if (
+                        uiState.isPlaybackBlockedByLimit ||
+                            uiState.concurrentSessionAlert?.isConcurrentStreamBlock == true
+                    ) {
+                        when (keyCode) {
+                            android.view.KeyEvent.KEYCODE_MEDIA_PLAY,
+                            android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                            android.view.KeyEvent.KEYCODE_MEDIA_PAUSE,
+                            android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                            android.view.KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                            android.view.KeyEvent.KEYCODE_MEDIA_REWIND -> return@onPreviewKeyEvent true
+                        }
+                    }
                     val isModalOrDrawerOpen =
                         showLiveChannelDrawer ||
                             showEpisodesDrawer ||
                             activeTrackSelectorType != null ||
                             showSyncPlayDialog ||
-                            uiState.playbackEnded
+                            uiState.playbackEnded ||
+                            uiState.concurrentSessionAlert != null ||
+                            uiState.isPlaybackBlockedByLimit
 
                     if (isModalOrDrawerOpen) {
                         return@onPreviewKeyEvent false
@@ -472,6 +563,7 @@ fun PlayerScreen(
                                     if (!uiState.isLiveTv) {
                                         if (hasUncommittedSeek) {
                                             pendingSeekTargetMs?.let { target ->
+                                                pendingSeekSetAtMs = SystemClock.elapsedRealtime()
                                                 activePlayer.seekTo(target)
                                                 viewModel.notifySyncPlaySeek(target)
                                             }
@@ -486,6 +578,7 @@ fun PlayerScreen(
                                     if (!videoPlayerState.controlsVisible) {
                                         if (!uiState.isLiveTv && hasUncommittedSeek) {
                                             pendingSeekTargetMs?.let { target ->
+                                                pendingSeekSetAtMs = SystemClock.elapsedRealtime()
                                                 activePlayer.seekTo(target)
                                                 viewModel.notifySyncPlaySeek(target)
                                             }
@@ -500,6 +593,7 @@ fun PlayerScreen(
                                     if (!videoPlayerState.controlsVisible && !uiState.isLiveTv) {
                                         if (hasUncommittedSeek) {
                                             pendingSeekTargetMs?.let { target ->
+                                                pendingSeekSetAtMs = SystemClock.elapsedRealtime()
                                                 activePlayer.seekTo(target)
                                                 viewModel.notifySyncPlaySeek(target)
                                             }
@@ -527,7 +621,11 @@ fun PlayerScreen(
                 .dPadEvents(
                     exoPlayer = activePlayer,
                     videoPlayerState = videoPlayerState,
-                    isDrawerOpen = showLiveChannelDrawer || showEpisodesDrawer,
+                    isDrawerOpen =
+                        showLiveChannelDrawer ||
+                            showEpisodesDrawer ||
+                            uiState.concurrentSessionAlert != null ||
+                            uiState.isPlaybackBlockedByLimit,
                 )
                 .focusable()
     ) {
@@ -583,6 +681,7 @@ fun PlayerScreen(
                     else -> Unit
                 }
             },
+            onRelease = { it.player = null },
             modifier = Modifier.fillMaxSize(),
         )
         if (isBuffering && !uiState.playbackEnded) {
@@ -592,6 +691,7 @@ fun PlayerScreen(
         VideoPlayerOverlay(
             modifier = Modifier.align(Alignment.BottomCenter),
             focusRequester = focusRequester,
+            isPlayWhenReady = isPlayWhenReady,
             state = videoPlayerState,
             isPlaying = isPlaying,
             controls = {
@@ -617,7 +717,12 @@ fun PlayerScreen(
                         showSyncPlayDialog = true
                     },
                     onPlayPauseSync = { shouldPlay -> viewModel.notifySyncPlayPlayPause(shouldPlay) },
-                    onSeekSync = { targetMs -> viewModel.notifySyncPlaySeek(targetMs) },
+                    onSeekSync = { targetMs ->
+                        pendingSeekTargetMs = targetMs
+                        pendingSeekSetAtMs = SystemClock.elapsedRealtime()
+                        currentPosition = targetMs
+                        viewModel.notifySyncPlaySeek(targetMs)
+                    },
                     isLiveTv = uiState.isLiveTv,
                     currentChannel = uiState.currentChannel,
                     epgNowEpochSec = uiState.epgNowEpochSec,
@@ -730,7 +835,9 @@ fun PlayerScreen(
                 activeTrackSelectorType == null &&
                 !showLiveChannelDrawer &&
                 !showEpisodesDrawer &&
-                !uiState.playbackEnded
+                !uiState.playbackEnded &&
+                uiState.concurrentSessionAlert == null &&
+                !uiState.isPlaybackBlockedByLimit
         ) {
             val skipButtonFocusRequester = remember { FocusRequester() }
             val isNextEpisode =
@@ -881,13 +988,17 @@ fun PlayerScreen(
         }
     }
 
-    uiState.concurrentSessionAlert?.let { alert ->
-        ConcurrentScreenAlertDialog(
-            header = alert.header,
-            message = alert.text,
-            isBlocking = alert.isConcurrentStreamBlock || uiState.isPlaybackBlockedByLimit,
-            onDismiss = { viewModel.dismissConcurrentSessionAlert() },
-        )
+    val isSessionRevokedActive = LocalSessionRevokedActive.current
+    if (!isSessionRevokedActive) {
+        uiState.concurrentSessionAlert?.let { alert ->
+            ConcurrentScreenAlertDialog(
+                header = alert.header,
+                message = alert.text,
+                isBlocking = alert.isConcurrentStreamBlock || uiState.isPlaybackBlockedByLimit,
+                timeoutMs = alert.timeoutMs,
+                onDismiss = { viewModel.dismissConcurrentSessionAlert() },
+            )
+        }
     }
 }
 
@@ -957,7 +1068,7 @@ fun VideoPlayerControls(
                     onPlayPauseToggle = onPlayPauseToggle,
                     onSeek = { fraction ->
                         val durationMs = player.duration
-                        if (durationMs > 0L) {
+                        if (durationMs != C.TIME_UNSET && durationMs > 0L) {
                             val targetMs =
                                 (durationMs * fraction).toLong().coerceIn(0L, durationMs)
                             player.seekTo(targetMs)

@@ -29,16 +29,28 @@ abstract class BasePlayerActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         isActivityStarted = true
-        updateMediaSessionPlayer(viewModel.player)
+        if (!viewModel.uiState.value.isPlaybackBlockedByLimit) {
+            updateMediaSessionPlayer(viewModel.player)
+        }
+    }
+
+    protected fun releaseMediaSession() {
+        runCatching { mediaSession?.release() }
+        mediaSession = null
     }
 
     protected fun updateMediaSessionPlayer(player: Player) {
-        runCatching { mediaSession?.release() }
-        mediaSession = null
+        releaseMediaSession()
         if (isDestroyed || (!isActivityStarted && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))) {
             return
         }
-        mediaSession = MediaSession.Builder(this, player).build()
+        mediaSession =
+            runCatching {
+                    MediaSession.Builder(this, player)
+                        .setId("jellyx_mobile_${System.nanoTime()}")
+                        .build()
+                }
+                .getOrNull()
     }
 
     override fun onResume() {
@@ -46,6 +58,11 @@ abstract class BasePlayerActivity : AppCompatActivity() {
 
         if (wasPip) {
             wasPip = false
+            if (viewModel.uiState.value.isPlaybackBlockedByLimit) {
+                viewModel.player.playWhenReady = false
+            }
+        } else if (viewModel.uiState.value.isPlaybackBlockedByLimit) {
+            viewModel.player.playWhenReady = false
         } else {
             viewModel.player.playWhenReady = viewModel.playWhenReady
         }

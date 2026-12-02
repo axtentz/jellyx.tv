@@ -114,6 +114,17 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                     }
+                    if (state.sessionRevokedMessage == null) {
+                        state.globalAlert?.let { alert ->
+                            ConcurrentScreenAlertDialog(
+                                header = alert.header,
+                                message = alert.text,
+                                isBlocking = alert.isConcurrentStreamBlock,
+                                timeoutMs = alert.timeoutMs,
+                                onDismiss = { viewModel.dismissGlobalAlert() },
+                            )
+                        }
+                    }
                 }
             }
         }

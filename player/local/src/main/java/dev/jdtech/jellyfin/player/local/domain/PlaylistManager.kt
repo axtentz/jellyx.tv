@@ -1,5 +1,6 @@
 package dev.jdtech.jellyfin.player.local.domain
 
+import android.net.Uri
 import androidx.core.net.toUri
 import androidx.media3.common.MimeTypes
 import dev.jdtech.jellyfin.models.JellyxChannel
@@ -7,12 +8,14 @@ import dev.jdtech.jellyfin.models.JellyxChapter
 import dev.jdtech.jellyfin.models.JellyxEpisode
 import dev.jdtech.jellyfin.models.JellyxItem
 import dev.jdtech.jellyfin.models.JellyxMovie
+import dev.jdtech.jellyfin.models.JellyxSourceType
 import dev.jdtech.jellyfin.models.JellyxSources
 import dev.jdtech.jellyfin.player.core.domain.models.ExternalSubtitle
 import dev.jdtech.jellyfin.player.core.domain.models.PlayerChapter
 import dev.jdtech.jellyfin.player.core.domain.models.PlayerItem
 import dev.jdtech.jellyfin.player.core.domain.models.TrickplayInfo
 import dev.jdtech.jellyfin.repository.JellyfinRepository
+import java.io.File
 import java.util.UUID
 import javax.inject.Inject
 import org.jellyfin.sdk.model.api.BaseItemKind
@@ -42,7 +45,7 @@ internal constructor(
         val initialItem =
             when (itemKind) {
                 BaseItemKind.MOVIE -> {
-                    val movie = repository.getMovie(itemId)
+                    val movie = repository.getLocalMovie(itemId) ?: repository.getMovie(itemId)
 
                     items = listOf(movie)
                     movie
@@ -100,19 +103,28 @@ internal constructor(
                     episode
                 }
                 BaseItemKind.EPISODE -> {
-                    val episode = repository.getEpisode(itemId)
+                    val localEpisode = repository.getLocalEpisode(itemId)
+                    if (localEpisode != null) {
+                        items =
+                            repository.getLocalSeasonEpisodes(localEpisode.seasonId).ifEmpty {
+                                listOf(localEpisode)
+                            }
+                        localEpisode
+                    } else {
+                        val episode = repository.getEpisode(itemId)
 
-                    val episodes =
-                        repository
-                            .getEpisodes(
-                                seriesId = episode.seriesId,
-                                seasonId = episode.seasonId,
-                                fields = listOf(ItemFields.CHAPTERS, ItemFields.TRICKPLAY),
-                            )
-                            .filter { !it.missing }
+                        val episodes =
+                            repository
+                                .getEpisodes(
+                                    seriesId = episode.seriesId,
+                                    seasonId = episode.seasonId,
+                                    fields = listOf(ItemFields.CHAPTERS, ItemFields.TRICKPLAY),
+                                )
+                                .filter { !it.missing }
 
-                    items = episodes
-                    episode
+                        items = episodes
+                        episode
+                    }
                 }
                 BaseItemKind.TV_CHANNEL -> {
                     val cachedChannels = items.filterIsInstance<JellyxChannel>()
@@ -307,8 +319,25 @@ internal constructor(
     ): PlayerItem {
         Timber.d("Converting JellyxItem ${this.id} to PlayerItem")
 
-        val mediaSources = repository.getMediaSources(id, true)
+        val mediaSources =
+            if (mediaSourceIndex == null) {
+                repository.getLocalMediaSources(id).ifEmpty {
+                    repository.getMediaSources(id, true)
+                }
+            } else {
+                repository.getMediaSources(id, true)
+            }
         val mediaSource = smartSourceSelector.selectSource(mediaSources, mediaSourceIndex)
+        val normalizedMediaUri =
+            if (
+                (mediaSource.type == JellyxSourceType.LOCAL || mediaSource.path.startsWith("/")) &&
+                    !mediaSource.path.startsWith("file://", ignoreCase = true) &&
+                    !mediaSource.path.startsWith("content://", ignoreCase = true)
+            ) {
+                Uri.fromFile(File(mediaSource.path)).toString()
+            } else {
+                mediaSource.path
+            }
         val videoStream =
             mediaSource.mediaStreams.firstOrNull { it.type == MediaStreamType.VIDEO }
         val audioStream =
@@ -316,21 +345,50 @@ internal constructor(
         val externalSubtitles =
             mediaSource.mediaStreams
                 .filter { mediaStream ->
-                    mediaStream.isExternal &&
-                        mediaStream.type == MediaStreamType.SUBTITLE &&
-                        !mediaStream.path.isNullOrBlank()
+                    if (!mediaStream.isExternal || mediaStream.type != MediaStreamType.SUBTITLE) {
+                        return@filter false
+                    }
+                    val rawPath = mediaStream.path?.trim().orEmpty()
+                    if (rawPath.isBlank() || rawPath.endsWith(".download", ignoreCase = true)) {
+                        return@filter false
+                    }
+                    val localFilePath =
+                        when {
+                            rawPath.startsWith("/") -> rawPath
+                            rawPath.startsWith("file://", ignoreCase = true) ->
+                                Uri.parse(rawPath).path?.takeIf { it.isNotBlank() }
+                                    ?: rawPath.removePrefix("file://")
+                            else -> null
+                        }
+                    if (localFilePath != null) {
+                        val file = File(localFilePath)
+                        file.exists() && file.length() > 0L
+                    } else {
+                        true
+                    }
                 }
-                .map { mediaStream ->
+                .mapNotNull { mediaStream ->
+                    val mimeType =
+                        when (mediaStream.codec.lowercase()) {
+                            "subrip", "srt" -> MimeTypes.APPLICATION_SUBRIP
+                            "webvtt", "vtt" -> MimeTypes.TEXT_VTT
+                            "ass", "ssa" -> MimeTypes.TEXT_SSA
+                            "ttml" -> MimeTypes.APPLICATION_TTML
+                            "tx3g" -> MimeTypes.APPLICATION_TX3G
+                            else -> return@mapNotNull null
+                        }
+                    val rawPath = mediaStream.path!!.trim()
+                    val subtitleUri =
+                        if (rawPath.startsWith("/")) {
+                            Uri.fromFile(File(rawPath))
+                        } else {
+                            rawPath.toUri()
+                        }
                     ExternalSubtitle(
                         mediaStream.title,
                         mediaStream.language,
-                        mediaStream.path!!.toUri(),
-                        when (mediaStream.codec.lowercase()) {
-                            "subrip" -> MimeTypes.APPLICATION_SUBRIP
-                            "webvtt" -> MimeTypes.TEXT_VTT
-                            "ass", "ssa" -> MimeTypes.TEXT_SSA
-                            else -> MimeTypes.TEXT_UNKNOWN
-                        },
+                        subtitleUri,
+                        mimeType,
                     )
                 }
         val hasAssSubtitles = PlayerEngineSelector.hasAssOrSsaSubtitles(mediaSource.mediaStreams)
@@ -355,7 +413,7 @@ internal constructor(
             name = name,
             itemId = id,
             mediaSourceId = mediaSource.id,
-            mediaSourceUri = mediaSource.path,
+            mediaSourceUri = normalizedMediaUri,
             playbackPosition = playbackPosition,
             parentIndexNumber = if (this is JellyxEpisode) parentIndexNumber else null,
             indexNumber = if (this is JellyxEpisode) indexNumber else null,

@@ -1005,4 +1005,10 @@ class SettingsViewModel @Inject constructor(private val appPreferences: AppPrefe
             else -> Unit
         }
     }
+
+    fun isTvLaunchOnBootEnabled(): Boolean = appPreferences.getValue(appPreferences.tvLaunchOnBoot)
+
+    fun setTvLaunchOnBootEnabled(enabled: Boolean) {
+        appPreferences.setValue(appPreferences.tvLaunchOnBoot, enabled)
+    }
 }

@@ -401,12 +401,11 @@ class SetupRepositoryImpl(
             )
 
         database.insertUser(user)
-        database.updateServerCurrentUser(realServerId, user.id)
-
         jellyfinApi.apply {
             api.update(accessToken = authenticationResult.accessToken)
             userId = authenticationResult.user?.id
         }
+        database.updateServerCurrentUser(realServerId, user.id)
     }
 
     override suspend fun getUsers(serverId: String): List<User> {
@@ -439,12 +438,12 @@ class SetupRepositoryImpl(
         val server = getCurrentServer() ?: return
         val user = database.getUser(userId) ?: return
         server.currentUserId = user.id
-        database.updateServer(server)
 
         jellyfinApi.apply {
             api.update(accessToken = user.accessToken)
             this.userId = user.id
         }
+        database.updateServer(server)
     }
 
     override suspend fun setCurrentAddress(addressId: UUID) {

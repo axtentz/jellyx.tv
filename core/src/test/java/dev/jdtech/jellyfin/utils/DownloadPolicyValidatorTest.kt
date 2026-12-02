@@ -130,4 +130,38 @@ class DownloadPolicyValidatorTest {
 
         assertEquals("1080p-sdr", selected?.id)
     }
+
+    @Test
+    fun `select1080pSdrSourceForDownload ignores LOCAL sources`() {
+        val localSource =
+            JellyxSource(
+                id = "local-1080p",
+                name = "Downloaded 1080p",
+                path = "/data/user/0/app/no_backup/offline_cache/movie.jellyx",
+                size = 2_000_000_000L,
+                mediaStreams = emptyList(),
+                type = JellyxSourceType.LOCAL,
+            )
+        val remote4kSource =
+            JellyxSource(
+                id = "remote-4k",
+                name = "4K Remote",
+                path = "https://example/4k.mkv",
+                size = 20_000_000_000L,
+                mediaStreams = emptyList(),
+                type = JellyxSourceType.REMOTE,
+            )
+
+        assertEquals(
+            null,
+            DownloadPolicyValidator.select1080pSdrSourceForDownload(listOf(localSource)),
+        )
+        assertEquals(
+            "remote-4k",
+            DownloadPolicyValidator.select1080pSdrSourceForDownload(
+                    listOf(localSource, remote4kSource)
+                )
+                ?.id,
+        )
+    }
 }

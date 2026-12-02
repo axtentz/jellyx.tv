@@ -19,6 +19,7 @@ import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.widget.ImageView
 import androidx.core.view.isVisible
+import androidx.media3.common.C
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil3.load
@@ -58,6 +59,7 @@ class PlayerGestureHelper(
     private var swipeGestureValueTrackerVolume = -1f
     private var swipeGestureValueTrackerBrightness = -1f
     private var swipeGestureValueTrackerProgress = -1L
+    private var swipeGestureStartPosMs = -1L
 
     private var swipeGestureVolumeOpen = false
     private var swipeGestureBrightnessOpen = false
@@ -187,23 +189,34 @@ class PlayerGestureHelper(
     }
 
     private fun fastForward() {
-        val currentPosition = playerView.player?.currentPosition ?: 0
-        val fastForwardPosition =
-            currentPosition + appPreferences.getValue(appPreferences.playerSeekForwardInc)
-        seekTo(fastForwardPosition)
+        val player = playerView.player ?: return
+        val target =
+            PlayerGestureMath.computeStepSeekPosition(
+                currentPositionMs = player.currentPosition,
+                deltaMs = appPreferences.getValue(appPreferences.playerSeekForwardInc),
+                durationMs = player.duration,
+                isSeekable = player.isCurrentMediaItemSeekable,
+            ) ?: return
+        seekTo(target)
         animateRipple(activity.binding.imageFfwdAnimationRipple)
     }
 
     private fun rewind() {
-        val currentPosition = playerView.player?.currentPosition ?: 0
-        val rewindPosition =
-            currentPosition - appPreferences.getValue(appPreferences.playerSeekBackInc)
-        seekTo(rewindPosition.coerceAtLeast(0))
+        val player = playerView.player ?: return
+        val target =
+            PlayerGestureMath.computeStepSeekPosition(
+                currentPositionMs = player.currentPosition,
+                deltaMs = -appPreferences.getValue(appPreferences.playerSeekBackInc),
+                durationMs = player.duration,
+                isSeekable = player.isCurrentMediaItemSeekable,
+            ) ?: return
+        seekTo(target)
         animateRipple(activity.binding.imageRewindAnimationRipple)
     }
 
     private fun togglePlayback() {
-        playerView.player?.playWhenReady = !playerView.player?.playWhenReady!!
+        val player = playerView.player ?: return
+        player.playWhenReady = !player.playWhenReady
         animateRipple(activity.binding.imagePlaybackAnimationRipple)
     }
 
@@ -268,11 +281,30 @@ class PlayerGestureHelper(
                                 !swipeGestureVolumeOpen &&
                                 (SystemClock.elapsedRealtime() - lastScaleEvent) > 200
                         ) {
-                            val currentPos = playerView.player?.currentPosition ?: 0
-                            val vidDuration = (playerView.player?.duration ?: 0).coerceAtLeast(0)
+                            val player = playerView.player ?: return false
+                            if (!player.isCurrentMediaItemSeekable) return false
+                            val rawPos = player.currentPosition
+                            val vidDuration = player.duration
+                            if (
+                                rawPos == C.TIME_UNSET ||
+                                    rawPos < 0L ||
+                                    vidDuration == C.TIME_UNSET ||
+                                    vidDuration <= 0L
+                            ) {
+                                return false
+                            }
+                            if (swipeGestureStartPosMs < 0L) {
+                                swipeGestureStartPosMs = rawPos
+                            }
 
-                            val difference = ((currentEvent.x - firstEvent.x) * 90).toLong()
-                            val newPos = (currentPos + difference).coerceIn(0, vidDuration)
+                            val newPos =
+                                PlayerGestureMath.computeSwipeSeekPosition(
+                                    startPositionMs = swipeGestureStartPosMs,
+                                    deltaX = currentEvent.x - firstEvent.x,
+                                    durationMs = vidDuration,
+                                    isSeekable = true,
+                                ) ?: return false
+                            val difference = newPos - swipeGestureStartPosMs
 
                             activity.binding.progressScrubberLayout.visibility = View.VISIBLE
                             activity.binding.progressScrubberText.text =
@@ -458,12 +490,11 @@ class PlayerGestureHelper(
             .apply { isQuickScaleEnabled = false }
 
     fun updateZoomMode(enabled: Boolean) {
-        if (playerView.player is MPVPlayer) {
-            (playerView.player as MPVPlayer).updateZoomMode(enabled)
-        } else {
-            playerView.resizeMode =
-                if (enabled) AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        val activePlayer = playerView.player
+        val isMpv = activePlayer is MPVPlayer
+        playerView.resizeMode = PlayerGestureMath.resolveResizeMode(isMpv, enabled)
+        if (activePlayer is MPVPlayer) {
+            activePlayer.updateZoomMode(enabled)
         }
         isZoomEnabled = enabled
     }
@@ -486,7 +517,7 @@ class PlayerGestureHelper(
             }
             activity.binding.progressScrubberLayout.apply {
                 if (isVisible) {
-                    if (swipeGestureValueTrackerProgress > -1) {
+                    if (swipeGestureValueTrackerProgress >= 0L) {
                         playerView.player?.seekTo(swipeGestureValueTrackerProgress)
                     }
                     removeCallbacks(hideGestureProgressOverlayAction)
@@ -496,6 +527,7 @@ class PlayerGestureHelper(
                     swipeGestureValueTrackerProgress = -1L
                 }
             }
+            swipeGestureStartPosMs = -1L
             currentNumberOfPointers = 0
         }
         if (
@@ -523,29 +555,31 @@ class PlayerGestureHelper(
 
     /** Check if [firstEvent] is in the gesture exclusion area */
     private fun inExclusionArea(firstEvent: MotionEvent): Boolean {
+        val viewWidth = playerView.width.takeIf { it > 0 } ?: screenWidth
+        val viewHeight = playerView.height.takeIf { it > 0 } ?: screenHeight
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val insets =
-                playerView.rootWindowInsets.getInsetsIgnoringVisibility(
+                playerView.rootWindowInsets?.getInsetsIgnoringVisibility(
                     WindowInsets.Type.systemGestures()
-                )
+                ) ?: return false
 
             if (
                 (firstEvent.x < insets.left) ||
-                    (firstEvent.x > (screenWidth - insets.right)) ||
+                    (firstEvent.x > (viewWidth - insets.right)) ||
                     (firstEvent.y < insets.top) ||
-                    (firstEvent.y > (screenHeight - insets.bottom))
+                    (firstEvent.y > (viewHeight - insets.bottom))
             ) {
                 return true
             }
         } else if (
             firstEvent.y < playerView.resources.dip(Constants.GESTURE_EXCLUSION_AREA_VERTICAL) ||
                 firstEvent.y >
-                    screenHeight -
+                    viewHeight -
                         playerView.resources.dip(Constants.GESTURE_EXCLUSION_AREA_VERTICAL) ||
                 firstEvent.x <
                     playerView.resources.dip(Constants.GESTURE_EXCLUSION_AREA_HORIZONTAL) ||
                 firstEvent.x >
-                    screenWidth -
+                    viewWidth -
                         playerView.resources.dip(Constants.GESTURE_EXCLUSION_AREA_HORIZONTAL)
         ) {
             return true

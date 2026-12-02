@@ -62,6 +62,7 @@ import dev.jdtech.jellyfin.core.R as CoreR
 import dev.jdtech.jellyfin.film.presentation.search.DEFAULT_STREAMING_PLATFORM_SHORTCUTS
 import dev.jdtech.jellyfin.film.presentation.search.SearchAction
 import dev.jdtech.jellyfin.film.presentation.search.SearchViewModel
+import dev.jdtech.jellyfin.film.presentation.search.StreamingPlatformShortcut
 import dev.jdtech.jellyfin.models.JellyxMovie
 import dev.jdtech.jellyfin.models.JellyxShow
 import dev.jdtech.jellyfin.models.toNativeRatings
@@ -71,14 +72,17 @@ import dev.jdtech.jellyfin.ui.components.ItemCard
 import dev.jdtech.jellyfin.utils.TvVoiceIntentParser
 import java.util.UUID
 import kotlinx.coroutines.delay
+import org.jellyfin.sdk.model.api.BaseItemKind
 
 @Composable
 fun SearchScreen(
     navigateToMovie: (itemId: UUID) -> Unit,
     navigateToShow: (itemId: UUID) -> Unit,
+    navigateToPlayer: (itemId: UUID, itemKind: BaseItemKind) -> Unit = { _, _ -> },
     isLoading: (Boolean) -> Unit,
     prefilledQuery: String? = null,
     prefilledIsPlatform: Boolean = true,
+    prefilledAutoPlayFirst: Boolean = false,
     prefilledQueryNonce: Long = 0L,
     onPrefilledQueryConsumed: () -> Unit = {},
     viewModel: SearchViewModel = hiltViewModel(),
@@ -89,7 +93,14 @@ fun SearchScreen(
     val resultsGridFocusRequester = remember { FocusRequester() }
     val searchFieldFocusRequester = remember { FocusRequester() }
     var focusResultsOnLoad by remember { mutableStateOf(false) }
+    var pendingAutoPlayQuery by remember { mutableStateOf<String?>(null) }
+    var lastImmediateSearchQuery by remember { mutableStateOf<String?>(null) }
+    var consumedPrefillKey by remember { mutableStateOf<Pair<String?, Long>?>(null) }
     var showVoiceFallbackHint by remember { mutableStateOf(false) }
+    val currentPrefillKey = prefilledQuery to prefilledQueryNonce
+    val hasPendingPrefill =
+        (prefilledQueryNonce > 0L || !prefilledQuery.isNullOrBlank()) &&
+            consumedPrefillKey != currentPrefillKey
 
     LaunchedEffect(state.loading) { isLoading(state.loading) }
 
@@ -112,28 +123,27 @@ fun SearchScreen(
 
     LaunchedEffect(prefilledQuery, prefilledQueryNonce) {
         if (prefilledQueryNonce > 0L || !prefilledQuery.isNullOrBlank()) {
-            val trimmed = prefilledQuery?.trim().orEmpty()
-            val matchedPlatform =
-                if (trimmed.isNotBlank()) {
-                    DEFAULT_STREAMING_PLATFORM_SHORTCUTS.firstOrNull {
-                        it.searchQuery.equals(trimmed, ignoreCase = true) ||
-                            it.id.equals(trimmed, ignoreCase = true)
-                    }
-                } else {
-                    null
-                }
+            consumedPrefillKey = currentPrefillKey
+            val matchedPlatform = findPlatformShortcut(prefilledQuery.orEmpty())
             if (prefilledIsPlatform && matchedPlatform != null) {
+                pendingAutoPlayQuery = null
+                lastImmediateSearchQuery = matchedPlatform.searchQuery
                 query = matchedPlatform.searchQuery
                 isPlatformFilterLocked = true
                 focusResultsOnLoad = true
+                viewModel.onAction(SearchAction.SelectPlatform(matchedPlatform.id))
             } else {
                 val cleaned = TvVoiceIntentParser.cleanVoiceQuery(prefilledQuery.orEmpty())
                 isPlatformFilterLocked = false
-                query = cleaned
                 if (cleaned.isNotBlank()) {
+                    lastImmediateSearchQuery = cleaned
+                    pendingAutoPlayQuery = if (prefilledAutoPlayFirst) cleaned else null
                     focusResultsOnLoad = true
+                    query = cleaned
                     viewModel.onAction(SearchAction.Search(cleaned))
                 } else {
+                    pendingAutoPlayQuery = null
+                    query = ""
                     runCatching { searchFieldFocusRequester.requestFocus() }
                 }
             }
@@ -141,20 +151,55 @@ fun SearchScreen(
         }
     }
 
-    LaunchedEffect(state.items, state.loading, focusResultsOnLoad) {
-        if (focusResultsOnLoad && !state.loading && state.items.isNotEmpty()) {
+    LaunchedEffect(
+        state.items,
+        state.loading,
+        state.activePlatformId,
+        focusResultsOnLoad,
+        pendingAutoPlayQuery,
+        isPlatformFilterLocked,
+        query,
+    ) {
+        val matchedPlatformId = findPlatformShortcut(query)?.id
+        val platformMatches =
+            !isPlatformFilterLocked ||
+                matchedPlatformId == null ||
+                state.activePlatformId == matchedPlatformId
+        val autoPlayTarget = pendingAutoPlayQuery
+        if (!state.loading && state.items.isNotEmpty() && platformMatches) {
+            if (autoPlayTarget != null && query.equals(autoPlayTarget, ignoreCase = true)) {
+                pendingAutoPlayQuery = null
+                focusResultsOnLoad = false
+                val firstItem = state.items.firstOrNull()
+                when (firstItem) {
+                    is JellyxMovie -> navigateToPlayer(firstItem.id, BaseItemKind.MOVIE)
+                    is JellyxShow -> navigateToPlayer(firstItem.id, BaseItemKind.SERIES)
+                    else -> runCatching { resultsGridFocusRequester.requestFocus() }
+                }
+            } else if (focusResultsOnLoad) {
+                focusResultsOnLoad = false
+                runCatching { resultsGridFocusRequester.requestFocus() }
+            }
+        } else if (
+            !state.loading &&
+                state.items.isEmpty() &&
+                autoPlayTarget != null &&
+                query.equals(autoPlayTarget, ignoreCase = true)
+        ) {
+            pendingAutoPlayQuery = null
             focusResultsOnLoad = false
-            runCatching { resultsGridFocusRequester.requestFocus() }
         }
     }
 
-    LaunchedEffect(query) {
-        val trimmed = query.trim()
-        val matchedPlatform =
-            DEFAULT_STREAMING_PLATFORM_SHORTCUTS.firstOrNull {
-                it.searchQuery.equals(trimmed, ignoreCase = true) ||
-                    it.id.equals(trimmed, ignoreCase = true)
-            }
+    LaunchedEffect(query, hasPendingPrefill) {
+        if (hasPendingPrefill && query.isBlank()) {
+            return@LaunchedEffect
+        }
+        if (lastImmediateSearchQuery != null && lastImmediateSearchQuery == query) {
+            lastImmediateSearchQuery = null
+            return@LaunchedEffect
+        }
+        val matchedPlatform = findPlatformShortcut(query)
         if (matchedPlatform != null) {
             viewModel.onAction(SearchAction.SelectPlatform(matchedPlatform.id))
         } else {
@@ -419,6 +464,15 @@ fun SearchScreen(
                 }
             }
         }
+    }
+}
+
+private fun findPlatformShortcut(query: String): StreamingPlatformShortcut? {
+    val trimmed = query.trim()
+    if (trimmed.isEmpty()) return null
+    return DEFAULT_STREAMING_PLATFORM_SHORTCUTS.firstOrNull {
+        it.searchQuery.equals(trimmed, ignoreCase = true) ||
+            it.id.equals(trimmed, ignoreCase = true)
     }
 }
 

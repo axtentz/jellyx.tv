@@ -58,9 +58,16 @@ constructor(
         val downloadId = inputData.getLong(KEY_DOWNLOAD_ID, -1L)
         val accessToken = inputData.getString(KEY_ACCESS_TOKEN)?.takeIf { it.isNotBlank() }
 
-        val subIds = inputData.getStringArray(KEY_SUB_IDS).orEmpty()
-        val subUrls = inputData.getStringArray(KEY_SUB_URLS).orEmpty()
-        val subPendingPaths = inputData.getStringArray(KEY_SUB_PENDING_PATHS).orEmpty()
+        val subIds =
+            inputData.getNullableStringArray(KEY_SUB_IDS)?.filterNotNull()?.toTypedArray().orEmpty()
+        val subUrls =
+            inputData.getNullableStringArray(KEY_SUB_URLS)?.filterNotNull()?.toTypedArray().orEmpty()
+        val subPendingPaths =
+            inputData
+                .getNullableStringArray(KEY_SUB_PENDING_PATHS)
+                ?.filterNotNull()
+                ?.toTypedArray()
+                .orEmpty()
 
         val uniqueWorkName = inputData.getString(KEY_UNIQUE_WORK_NAME) ?: "jellyx_dl_$sourceId"
         if (downloadId != -1L && !transferRegistry.contains(downloadId)) {
@@ -107,7 +114,6 @@ constructor(
             if (!moveFile(pendingFile, finalFile)) {
                 throw IllegalStateException("No se pudo mover la descarga al almacenamiento privado.")
             }
-            database.setSourcePath(sourceId, finalFile.path)
 
             downloadExternalSubtitles(
                 subIds = subIds,
@@ -115,6 +121,8 @@ constructor(
                 subPendingPaths = subPendingPaths,
                 accessToken = accessToken,
             )
+
+            database.setSourcePath(sourceId, finalFile.path)
 
             if (downloadId != -1L) {
                 transferRegistry.update(downloadId, DownloadManager.STATUS_SUCCESSFUL, 100)

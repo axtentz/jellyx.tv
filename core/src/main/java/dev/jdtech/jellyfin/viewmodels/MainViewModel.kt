@@ -85,11 +85,42 @@ constructor(
         }
     }
 
+    fun dismissGlobalAlert() {
+        _state.update { it.copy(globalAlert = null) }
+    }
+
     private fun observeSessionRevocation() {
         viewModelScope.launch {
             sessionEventManager.events.collect { event ->
-                if (event is SessionAlertEvent.SessionRevoked) {
-                    _state.update { it.copy(sessionRevokedMessage = event.reason) }
+                when (event) {
+                    is SessionAlertEvent.SessionRevoked -> {
+                        _state.update {
+                            it.copy(
+                                sessionRevokedMessage = event.reason,
+                                globalAlert = null,
+                            )
+                        }
+                    }
+                    is SessionAlertEvent.DisplayMessage -> {
+                        if (!sessionEventManager.isPlayerForeground()) {
+                            _state.update { it.copy(globalAlert = event) }
+                        }
+                    }
+                    is SessionAlertEvent.ForceStopPlayback -> {
+                        if (!sessionEventManager.isPlayerForeground()) {
+                            _state.update {
+                                it.copy(
+                                    globalAlert =
+                                        SessionAlertEvent.DisplayMessage(
+                                            header = "Límite de pantallas alcanzado",
+                                            text =
+                                                "Tu cuenta superó el límite de pantallas simultáneas autorizadas. La reproducción fue detenida por el servidor.",
+                                            isConcurrentStreamBlock = true,
+                                        )
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -102,7 +133,14 @@ constructor(
         if (bootstrappedSessionKey == key) return
         bootstrappedSessionKey = key
         sessionEventManager.startListening()
-        viewModelScope.launch { runCatching { repositoryProvider.get().postCapabilities() } }
+        viewModelScope.launch {
+            runCatching { repositoryProvider.get().postCapabilities() }
+                .onFailure { err ->
+                    if (sessionEventManager.isUnauthorizedError(err)) {
+                        sessionEventManager.handleUnauthorizedError(err)
+                    }
+                }
+        }
     }
 
     /**
@@ -164,6 +202,7 @@ constructor(
                         hasCurrentUser = flags.hasCurrentUser,
                         isOfflineMode = offlineMode,
                         sessionRevokedMessage = _state.value.sessionRevokedMessage,
+                        globalAlert = _state.value.globalAlert,
                     )
                 }
                 .collect { mainState -> _state.emit(mainState) }
@@ -188,4 +227,5 @@ data class MainState(
     val hasCurrentUser: Boolean = false,
     val isOfflineMode: Boolean = false,
     val sessionRevokedMessage: String? = null,
+    val globalAlert: SessionAlertEvent.DisplayMessage? = null,
 )

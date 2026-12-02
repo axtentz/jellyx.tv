@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <capability android:name="actions.intent.GET_THING">
+        <intent
+            android:action="android.intent.action.SEARCH"
+            android:targetPackage="@string/tv_app_package_id"
+            android:targetClass="dev.jdtech.jellyfin.MainActivity">
+            <parameter
+                android:name="thing.name"
+                android:key="query" />
+        </intent>
+    </capability>
+    <capability android:name="actions.intent.PLAY_MEDIA">
+        <intent
+            android:action="android.media.action.MEDIA_PLAY_FROM_SEARCH"
+            android:targetPackage="@string/tv_app_package_id"
+            android:targetClass="dev.jdtech.jellyfin.MainActivity">
+            <parameter
+                android:name="media.name"
+                android:key="query" />
+        </intent>
+    </capability>
+    <capability android:name="actions.intent.WATCH_CONTENT">
+        <intent
+            android:action="android.media.action.MEDIA_PLAY_FROM_SEARCH"
+            android:targetPackage="@string/tv_app_package_id"
+            android:targetClass="dev.jdtech.jellyfin.MainActivity">
+            <parameter
+                android:name="content.name"
+                android:key="query" />
+        </intent>
+    </capability>
+</shortcuts>
+

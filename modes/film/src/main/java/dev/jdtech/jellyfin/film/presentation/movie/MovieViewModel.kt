@@ -8,6 +8,7 @@ import dev.jdtech.jellyfin.models.JellyxItemPerson
 import dev.jdtech.jellyfin.models.JellyxMovie
 import dev.jdtech.jellyfin.repository.JellyfinRepository
 import dev.jdtech.jellyfin.settings.domain.AppPreferences
+import dev.jdtech.jellyfin.utils.Downloader
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,7 @@ constructor(
     private val repository: JellyfinRepository,
     private val appPreferences: AppPreferences,
     private val videoMetadataParser: VideoMetadataParser,
+    private val downloader: Downloader,
 ) : ViewModel() {
     private val _state = MutableStateFlow(MovieState())
     val state = _state.asStateFlow()
@@ -34,6 +36,7 @@ constructor(
         this.movieId = movieId
         viewModelScope.launch {
             try {
+                runCatching { downloader.reconcileCompletedDownloads() }
                 val movie = repository.getMovie(movieId)
                 val videoMetadata = videoMetadataParser.parse(movie.sources)
                 val actors = getActors(movie)

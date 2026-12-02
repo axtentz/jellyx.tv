@@ -107,4 +107,92 @@ class StreamingPlatformFilterTest {
         val disney = StreamingPlatformCatalog.findById("disney")!!
         assertFalse(StreamingPlatformCatalog.matchesStudioName(disney, "Paramount"))
     }
+
+    @Test
+    fun matchTagNames_matchesPlatformTagsAndRejectsFalsePositives() {
+        val netflix = StreamingPlatformCatalog.findById("netflix")!!
+        assertEquals(
+            listOf("Netflix", "Netflix Original", "Streaming: Netflix", "Películas Netflix"),
+            StreamingPlatformCatalog.matchTagNames(
+                netflix,
+                listOf(
+                    "Netflix",
+                    "Netflix Original",
+                    "Streaming: Netflix",
+                    "Películas Netflix",
+                    "Netflix",
+                    "Drama",
+                ),
+            ),
+        )
+
+        val prime = StreamingPlatformCatalog.findById("prime")!!
+        assertEquals(
+            listOf("Prime Video", "Amazon Originals", "Amazon"),
+            StreamingPlatformCatalog.matchTagNames(
+                prime,
+                listOf(
+                    "Prime Video",
+                    "Amazon Originals",
+                    "Amazon",
+                    "amazon rainforest",
+                    "prime minister",
+                ),
+            ),
+        )
+
+        val hbo = StreamingPlatformCatalog.findById("hbo")!!
+        assertEquals(
+            listOf("HBO Max", "Max", "HBO Originals"),
+            StreamingPlatformCatalog.matchTagNames(
+                hbo,
+                listOf("HBO Max", "Max", "HBO Originals", "maximus", "miramax", "mad max"),
+            ),
+        )
+
+        val apple = StreamingPlatformCatalog.findById("apple")!!
+        assertEquals(
+            listOf("Apple TV+", "Apple Originals"),
+            StreamingPlatformCatalog.matchTagNames(
+                apple,
+                listOf("Apple TV+", "Apple Originals", "apple pie", "pineapple"),
+            ),
+        )
+    }
+
+    @Test
+    fun matchesContainerName_matchesLibrariesAndCollectionsSafely() {
+        val netflix = StreamingPlatformCatalog.findById("netflix")!!
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(netflix, "Netflix"))
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(netflix, "Netflix Original"))
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(netflix, "Streaming: Netflix"))
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(netflix, "Películas Netflix"))
+
+        val disney = StreamingPlatformCatalog.findById("disney")!!
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(disney, "Disney Plus"))
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(disney, "Disney+ Originals"))
+
+        val hbo = StreamingPlatformCatalog.findById("hbo")!!
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(hbo, "HBO Max"))
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(hbo, "Max"))
+        assertFalse(StreamingPlatformCatalog.matchesContainerName(hbo, "maximus"))
+        assertFalse(StreamingPlatformCatalog.matchesContainerName(hbo, "miramax"))
+        assertFalse(StreamingPlatformCatalog.matchesContainerName(hbo, "Mad Max"))
+
+        val prime = StreamingPlatformCatalog.findById("prime")!!
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(prime, "Amazon Originals"))
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(prime, "Prime Video"))
+        assertFalse(StreamingPlatformCatalog.matchesContainerName(prime, "amazon rainforest"))
+        assertFalse(StreamingPlatformCatalog.matchesContainerName(prime, "prime minister"))
+
+        val apple = StreamingPlatformCatalog.findById("apple")!!
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(apple, "Apple TV+"))
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(apple, "Apple Originals"))
+        assertFalse(StreamingPlatformCatalog.matchesContainerName(apple, "pineapple"))
+        assertFalse(StreamingPlatformCatalog.matchesContainerName(apple, "apple pie"))
+
+        val paramount = StreamingPlatformCatalog.findById("paramount")!!
+        assertTrue(StreamingPlatformCatalog.matchesContainerName(paramount, "Paramount+"))
+        assertFalse(StreamingPlatformCatalog.matchesContainerName(paramount, ""))
+    }
 }

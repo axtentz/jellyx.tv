@@ -133,52 +133,58 @@ constructor(
 
     fun buildCacheDataSourceFactory(upstreamFactory: DataSource.Factory): DataSource.Factory {
         return DataSource.Factory {
-            val activeCache = if (shouldUseDiskCache()) getOrCreateSimpleCacheSafely() else null
-            if (activeCache == null) {
-                upstreamFactory.createDataSource()
-            } else {
-                val cacheReadFactory = DataSource.Factory {
-                    AesCipherDataSource(secretKey, FileDataSource())
-                }
-                val cacheWriteFactory = DataSink.Factory {
-                    AesCipherDataSink(
-                        secretKey,
-                        CacheDataSink(activeCache, CacheDataSink.DEFAULT_FRAGMENT_SIZE),
-                        ByteArray(SCRATCH_BUFFER_SIZE_BYTES),
-                    )
-                }
-                val cacheDataSourceFactory =
-                    CacheDataSource.Factory()
-                        .setCache(activeCache)
-                        .setUpstreamDataSourceFactory(upstreamFactory)
-                        .setCacheReadDataSourceFactory(cacheReadFactory)
-                        .setCacheWriteDataSinkFactory(cacheWriteFactory)
-                        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-
-                LiveTvBypassDataSource(
-                    directSource = upstreamFactory.createDataSource(),
-                    cachedSource = cacheDataSourceFactory.createDataSource(),
-                )
-            }
+            LiveTvBypassDataSource(
+                directSource = upstreamFactory.createDataSource(),
+                cachedSourceFactory = {
+                    val activeCache =
+                        if (shouldUseDiskCache()) getOrCreateSimpleCacheSafely() else null
+                    if (activeCache == null) {
+                        null
+                    } else {
+                        val cacheReadFactory = DataSource.Factory {
+                            AesCipherDataSource(secretKey, FileDataSource())
+                        }
+                        val cacheWriteFactory = DataSink.Factory {
+                            AesCipherDataSink(
+                                secretKey,
+                                CacheDataSink(activeCache, CacheDataSink.DEFAULT_FRAGMENT_SIZE),
+                                ByteArray(SCRATCH_BUFFER_SIZE_BYTES),
+                            )
+                        }
+                        CacheDataSource.Factory()
+                            .setCache(activeCache)
+                            .setUpstreamDataSourceFactory(upstreamFactory)
+                            .setCacheReadDataSourceFactory(cacheReadFactory)
+                            .setCacheWriteDataSinkFactory(cacheWriteFactory)
+                            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                            .createDataSource()
+                    }
+                },
+            )
         }
     }
 
     fun evictItem(itemId: UUID) {
-        ioScope.launch {
-            try {
-                val activeCache = simpleCacheInstance ?: return@launch
-                val idToken = itemId.toString()
-                val matchingKeys =
-                    activeCache.keys.filter { key -> key.contains(idToken, ignoreCase = true) }
-                matchingKeys.forEach { key -> activeCache.removeResource(key) }
-                if (matchingKeys.isNotEmpty()) {
-                    Timber.d("Evicted %d cached keys for item %s", matchingKeys.size, itemId)
+        ioScope.launch { evictItemSync(itemId) }
+    }
+
+    suspend fun evictItemSync(itemId: UUID) =
+        withContext(Dispatchers.IO) {
+            synchronized(cacheLock) {
+                try {
+                    val activeCache = simpleCacheInstance ?: return@withContext
+                    val idToken = itemId.toString()
+                    val matchingKeys =
+                        activeCache.keys.filter { key -> key.contains(idToken, ignoreCase = true) }
+                    matchingKeys.forEach { key -> activeCache.removeResource(key) }
+                    if (matchingKeys.isNotEmpty()) {
+                        Timber.d("Evicted %d cached keys for item %s", matchingKeys.size, itemId)
+                    }
+                } catch (e: Exception) {
+                    Timber.w(e, "Failed to evict cached media for %s", itemId)
                 }
-            } catch (e: Exception) {
-                Timber.w(e, "Failed to evict cached media for %s", itemId)
             }
         }
-    }
 
     suspend fun prepareForPlayback(itemId: UUID?, clearMpvCache: Boolean = true) =
         withContext(Dispatchers.IO) {
@@ -290,13 +296,30 @@ constructor(
 
     private class LiveTvBypassDataSource(
         private val directSource: DataSource,
-        private val cachedSource: DataSource,
+        private val cachedSourceFactory: () -> DataSource?,
     ) : DataSource {
         private var activeSource: DataSource? = null
+        private var cachedSource: DataSource? = null
+        private var cachedSourceResolved: Boolean = false
+        private val transferListeners = mutableListOf<TransferListener>()
 
         override fun addTransferListener(transferListener: TransferListener) {
+            transferListeners.add(transferListener)
             directSource.addTransferListener(transferListener)
-            cachedSource.addTransferListener(transferListener)
+            cachedSource?.addTransferListener(transferListener)
+        }
+
+        private fun getOrCreateCachedSource(): DataSource? {
+            if (!cachedSourceResolved) {
+                cachedSourceResolved = true
+                cachedSource =
+                    cachedSourceFactory()?.also { created ->
+                        transferListeners.forEach { listener ->
+                            created.addTransferListener(listener)
+                        }
+                    }
+            }
+            return cachedSource
         }
 
         override fun open(dataSpec: DataSpec): Long {
@@ -313,7 +336,12 @@ constructor(
             val scheme = dataSpec.uri.scheme?.lowercase()
             val isLocalFile =
                 scheme == null || scheme == "file" || scheme == "content" || url.startsWith("/")
-            val chosen = if (isLiveStream || isLocalFile) directSource else cachedSource
+            val chosen =
+                if (isLiveStream || isLocalFile) {
+                    directSource
+                } else {
+                    getOrCreateCachedSource() ?: directSource
+                }
             activeSource = chosen
             return chosen.open(dataSpec)
         }

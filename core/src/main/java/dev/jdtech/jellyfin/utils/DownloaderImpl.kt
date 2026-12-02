@@ -165,10 +165,20 @@ class DownloaderImpl(
             for (mediaStream in source.mediaStreams.filter { it.isExternal }) {
                 val streamUrl = mediaStream.path?.takeIf { it.isNotBlank() } ?: continue
                 val subId = UUID.randomUUID()
+                val ext =
+                    when (mediaStream.codec.lowercase()) {
+                        "subrip", "srt" -> "srt"
+                        "webvtt", "vtt" -> "vtt"
+                        "ass" -> "ass"
+                        "ssa" -> "ssa"
+                        else -> "jellyx"
+                    }
                 val subPendingFile =
-                    File(storageDir, "${item.id}.${source.id}.$subId.jellyx.download")
+                    File(storageDir, "${item.id}.${source.id}.$subId.$ext.download")
                 database.insertMediaStream(
-                    mediaStream.toJellyxMediaStreamDto(subId, source.id, subPendingFile.path)
+                    mediaStream
+                        .toJellyxMediaStreamDto(subId, source.id, subPendingFile.path)
+                        .copy(downloadId = downloadId)
                 )
                 subIds.add(subId.toString())
                 subUrls.add(streamUrl)
@@ -364,6 +374,14 @@ class DownloaderImpl(
                     mediaStream.downloadId != null &&
                         transferRegistry.contains(mediaStream.downloadId!!)
                 ) {
+                    continue
+                }
+                val ownerSource =
+                    mediaStream.downloadId?.let { database.getSourceByDownloadId(it) }
+                        ?: database.getPendingDownloadSources().firstOrNull {
+                            it.id == mediaStream.sourceId
+                        }
+                if (ownerSource != null && isUniqueWorkActive(uniqueWorkNameFor(ownerSource.itemId))) {
                     continue
                 }
                 runCatching {

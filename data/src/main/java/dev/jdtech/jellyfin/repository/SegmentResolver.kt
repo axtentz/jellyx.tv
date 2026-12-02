@@ -10,6 +10,8 @@ import dev.jdtech.jellyfin.models.toJellyxSegment
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToLong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -29,15 +31,18 @@ class SegmentResolver(
             .readTimeout(3, TimeUnit.SECONDS)
             .build(),
 ) {
+    suspend fun resolveLocalSegments(itemId: UUID): List<JellyxSegment> =
+        withContext(Dispatchers.IO) {
+            runCatching { database.getSegments(itemId).map { it.toJellyxSegment() } }
+                .getOrDefault(emptyList())
+        }
+
     suspend fun resolveSegments(
         itemId: UUID,
         chapters: List<JellyxChapter>? = null,
         durationMs: Long? = null,
     ): List<JellyxSegment> {
-        val databaseSegments = runCatching {
-            database.getSegments(itemId).map { it.toJellyxSegment() }
-        }
-            .getOrDefault(emptyList())
+        val databaseSegments = resolveLocalSegments(itemId)
         if (databaseSegments.isNotEmpty()) {
             return databaseSegments
         }
@@ -73,25 +78,26 @@ class SegmentResolver(
         return extractSegmentsFromChapters(resolvedChapters.orEmpty(), durationMs)
     }
 
-    private fun fetchIntroSkipperSegments(itemId: UUID): List<JellyxSegment> {
-        val baseUrl = jellyfinApi.api.baseUrl?.trimEnd('/') ?: return emptyList()
-        if (baseUrl.isBlank()) return emptyList()
+    private suspend fun fetchIntroSkipperSegments(itemId: UUID): List<JellyxSegment> =
+        withContext(Dispatchers.IO) {
+            val baseUrl = jellyfinApi.api.baseUrl?.trimEnd('/') ?: return@withContext emptyList()
+            if (baseUrl.isBlank()) return@withContext emptyList()
 
-        return runCatching {
-                val requestBuilder =
-                    Request.Builder().url("$baseUrl/Episode/$itemId/IntroTimestamps")
-                jellyfinApi.api.accessToken
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { token -> requestBuilder.header("X-Emby-Token", token) }
-                httpClient.newCall(requestBuilder.build()).execute().use { response ->
-                    if (!response.isSuccessful) return@runCatching emptyList()
-                    val body = response.body.string()
-                    parseIntroSkipperJson(body)
+            runCatching {
+                    val requestBuilder =
+                        Request.Builder().url("$baseUrl/Episode/$itemId/IntroTimestamps")
+                    jellyfinApi.api.accessToken
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { token -> requestBuilder.header("X-Emby-Token", token) }
+                    httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                        if (!response.isSuccessful) return@runCatching emptyList()
+                        val body = response.body.string()
+                        parseIntroSkipperJson(body)
+                    }
                 }
-            }
-            .onFailure { Timber.d(it, "IntroSkipper fallback failed for %s", itemId) }
-            .getOrDefault(emptyList())
-    }
+                .onFailure { Timber.d(it, "IntroSkipper fallback failed for %s", itemId) }
+                .getOrDefault(emptyList())
+        }
 
     internal fun parseIntroSkipperJson(jsonString: String): List<JellyxSegment> {
         if (jsonString.isBlank()) return emptyList()

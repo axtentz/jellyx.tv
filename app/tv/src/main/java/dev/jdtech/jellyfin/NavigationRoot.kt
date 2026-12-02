@@ -2,7 +2,10 @@ package dev.jdtech.jellyfin
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -43,9 +46,10 @@ fun NavigationRoot(
     hasCurrentUser: Boolean,
     pendingDeepLinkRoute: NavKey? = null,
     onDeepLinkConsumed: () -> Unit = {},
-    pendingVoiceSearchQuery: String? = null,
-    pendingVoiceSearchNonce: Long = 0L,
+    pendingVoiceSearchState: State<ExternalSearchRequest?> = remember { mutableStateOf(null) },
     onVoiceSearchConsumed: () -> Unit = {},
+    pendingReturnHomeNonceState: State<Long> = remember { mutableLongStateOf(0L) },
+    onReturnHomeConsumed: () -> Unit = {},
 ) {
     val setupComplete = hasServers && hasCurrentServer && hasCurrentUser
 
@@ -88,13 +92,28 @@ fun NavigationRoot(
 
     LaunchedEffect(setupComplete, pendingDeepLinkRoute) {
         if (setupComplete && pendingDeepLinkRoute != null) {
+            if (pendingDeepLinkRoute is PlayerRoute) {
+                while (backStack.lastOrNull() is PlayerRoute) {
+                    backStack.removeLastOrNull()
+                }
+            }
             navigateOrReuse(pendingDeepLinkRoute)
             onDeepLinkConsumed()
         }
     }
 
+    val pendingVoiceSearchNonce = pendingVoiceSearchState.value?.nonce ?: 0L
     LaunchedEffect(setupComplete, pendingVoiceSearchNonce) {
         if (setupComplete && pendingVoiceSearchNonce > 0L) {
+            if (backStack.lastOrNull() != MainRoute) {
+                navigateToMain()
+            }
+        }
+    }
+
+    val pendingReturnHomeNonce = pendingReturnHomeNonceState.value
+    LaunchedEffect(setupComplete, pendingReturnHomeNonce) {
+        if (setupComplete && pendingReturnHomeNonce > 0L) {
             if (backStack.lastOrNull() != MainRoute) {
                 navigateToMain()
             }
@@ -128,9 +147,10 @@ fun NavigationRoot(
                         goBack = goBack,
                         permissionViewModel = permissionViewModel,
                         permissionApplicable = permissionState.currentRequest != null,
-                        externalSearchQuery = pendingVoiceSearchQuery,
-                        externalSearchNonce = pendingVoiceSearchNonce,
+                        externalSearchState = pendingVoiceSearchState,
                         onExternalSearchConsumed = onVoiceSearchConsumed,
+                        returnHomeNonceState = pendingReturnHomeNonceState,
+                        onReturnHomeConsumed = onReturnHomeConsumed,
                     )
                 },
         )
@@ -151,15 +171,16 @@ private fun EntryProviderScope<NavKey>.tvEntries(
     goBack: () -> Unit,
     permissionViewModel: PermissionViewModel,
     permissionApplicable: Boolean,
-    externalSearchQuery: String? = null,
-    externalSearchNonce: Long = 0L,
+    externalSearchState: State<ExternalSearchRequest?>,
     onExternalSearchConsumed: () -> Unit = {},
+    returnHomeNonceState: State<Long>,
+    onReturnHomeConsumed: () -> Unit = {},
 ) {
     entry<WelcomeRoute> {
         WelcomeScreen(
             onContinueClick =
                 dropUnlessResumed {
-                    navigate(if (permissionApplicable) PermissionRoute else ServersRoute)
+                    navigateOrReuse(if (permissionApplicable) PermissionRoute else ServersRoute)
                 }
         )
     }
@@ -170,18 +191,18 @@ private fun EntryProviderScope<NavKey>.tvEntries(
                 dropUnlessResumed {
                     // Pop the permission entry so back from Servers returns to Welcome.
                     goBack()
-                    navigate(ServersRoute)
+                    navigateOrReuse(ServersRoute)
                 },
         )
     }
     entry<ServersRoute> {
         ServersScreen(
-            navigateToUsers = dropUnlessResumed { navigate(UsersRoute) },
-            onAddClick = dropUnlessResumed { navigate(AddServerRoute) },
+            navigateToUsers = dropUnlessResumed { navigateOrReuse(UsersRoute) },
+            onAddClick = dropUnlessResumed { navigateOrReuse(AddServerRoute) },
         )
     }
     entry<AddServerRoute> {
-        AddServerScreen(onSuccess = dropUnlessResumed { navigate(UsersRoute) })
+        AddServerScreen(onSuccess = dropUnlessResumed { navigateOrReuse(UsersRoute) })
     }
     entry<UsersRoute> {
         UsersScreen(
@@ -233,9 +254,10 @@ private fun EntryProviderScope<NavKey>.tvEntries(
                         PlayerRoute(itemId = itemId.toString(), itemKind = itemKind.serialName)
                     )
                 },
-            externalSearchQuery = externalSearchQuery,
-            externalSearchNonce = externalSearchNonce,
+            externalSearchState = externalSearchState,
             onExternalSearchConsumed = onExternalSearchConsumed,
+            returnHomeNonceState = returnHomeNonceState,
+            onReturnHomeConsumed = onReturnHomeConsumed,
         )
     }
     entry<LibraryRoute> { key ->
@@ -264,8 +286,13 @@ private fun EntryProviderScope<NavKey>.tvEntries(
         )
     }
     entry<MovieRoute> { key ->
+        val parsedId = runCatching { UUID.fromString(key.itemId) }.getOrNull()
+        if (parsedId == null) {
+            LaunchedEffect(key.itemId) { goBack() }
+            return@entry
+        }
         MovieScreen(
-            movieId = UUID.fromString(key.itemId),
+            movieId = parsedId,
             navigateToPlayer =
                 resumedAction { itemId ->
                     navigate(
@@ -278,8 +305,13 @@ private fun EntryProviderScope<NavKey>.tvEntries(
         )
     }
     entry<ShowRoute> { key ->
+        val parsedId = runCatching { UUID.fromString(key.itemId) }.getOrNull()
+        if (parsedId == null) {
+            LaunchedEffect(key.itemId) { goBack() }
+            return@entry
+        }
         ShowScreen(
-            showId = UUID.fromString(key.itemId),
+            showId = parsedId,
             navigateToItem =
                 resumedAction { item ->
                     when (item) {
@@ -299,8 +331,13 @@ private fun EntryProviderScope<NavKey>.tvEntries(
         )
     }
     entry<SeasonRoute> { key ->
+        val parsedId = runCatching { UUID.fromString(key.seasonId) }.getOrNull()
+        if (parsedId == null) {
+            LaunchedEffect(key.seasonId) { goBack() }
+            return@entry
+        }
         SeasonScreen(
-            seasonId = UUID.fromString(key.seasonId),
+            seasonId = parsedId,
             navigateToPlayer =
                 resumedAction { itemId ->
                     navigate(
@@ -313,8 +350,13 @@ private fun EntryProviderScope<NavKey>.tvEntries(
         )
     }
     entry<PlayerRoute> { key ->
+        val parsedId = runCatching { UUID.fromString(key.itemId) }.getOrNull()
+        if (parsedId == null) {
+            LaunchedEffect(key.itemId) { goBack() }
+            return@entry
+        }
         PlayerScreen(
-            itemId = UUID.fromString(key.itemId),
+            itemId = parsedId,
             itemKind = key.itemKind,
             startFromBeginning = false,
             onNavigateBack = goBack,
@@ -340,8 +382,8 @@ private fun EntryProviderScope<NavKey>.tvEntries(
     }
     entry<SettingsRoute> {
         SettingsScreen(
-            navigateToUsers = dropUnlessResumed { navigate(UsersRoute) },
-            navigateToServers = dropUnlessResumed { navigate(ServersRoute) },
+            navigateToUsers = dropUnlessResumed { navigateOrReuse(UsersRoute) },
+            navigateToServers = dropUnlessResumed { navigateOrReuse(ServersRoute) },
             navigateToSubSettings =
                 resumedAction { indexes -> navigate(SettingsSubRoute(indexes = indexes)) },
         )
@@ -349,8 +391,8 @@ private fun EntryProviderScope<NavKey>.tvEntries(
     entry<SettingsSubRoute> { key ->
         SettingsSubScreen(
             indexes = key.indexes,
-            navigateToUsers = dropUnlessResumed { navigate(UsersRoute) },
-            navigateToServers = dropUnlessResumed { navigate(ServersRoute) },
+            navigateToUsers = dropUnlessResumed { navigateOrReuse(UsersRoute) },
+            navigateToServers = dropUnlessResumed { navigateOrReuse(ServersRoute) },
             navigateToSubSettings =
                 resumedAction { indexes -> navigate(SettingsSubRoute(indexes = indexes)) },
         )

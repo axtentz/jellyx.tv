@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tv_voice_app_label" translatable="false">JellyxTV</string>
+    <string name="search_settings_description">Películas, series y canales en JellyxTV</string>
+</resources>
+

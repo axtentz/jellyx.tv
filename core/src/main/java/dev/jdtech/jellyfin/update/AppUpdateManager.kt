@@ -17,6 +17,7 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -77,6 +78,7 @@ constructor(
     val updateError: StateFlow<String?> = _updateError.asStateFlow()
 
     private val checkMutex = Mutex()
+    private val installMutex = Mutex()
 
     val currentVersionName: String
         get() = DataBuildConfig.VERSION_NAME
@@ -185,94 +187,106 @@ constructor(
     }
 
     suspend fun downloadAndInstall(info: AppUpdateInfo) =
-        withContext(Dispatchers.IO) {
-            _updateError.value = null
-            val updatesDir = File(context.cacheDir, UPDATES_DIR_NAME).apply { mkdirs() }
-            val apkFile = File(updatesDir, "jellyx-update-${info.versionName}.apk")
-            val pendingFile = File(updatesDir, "jellyx-update.apk.download")
+        installMutex.withLock {
+            withContext(Dispatchers.IO) {
+                _updateError.value = null
+                val safeVersion = info.versionName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val updatesDir = File(context.cacheDir, UPDATES_DIR_NAME).apply { mkdirs() }
+                val apkFile = File(updatesDir, "jellyx-update-$safeVersion.apk")
+                val pendingFile = File(updatesDir, "jellyx-update.apk.download")
 
-            try {
-                if (!apkFile.exists() || !verifySha256IfProvided(apkFile, info.sha256)) {
-                    apkFile.delete()
-                    pendingFile.delete()
-                    _downloadProgress.value = 0f
+                try {
+                    if (!apkFile.exists() || !verifySha256IfProvided(apkFile, info.sha256)) {
+                        apkFile.delete()
+                        pendingFile.delete()
+                        _downloadProgress.value = 0f
 
-                    val request =
-                        Request.Builder()
-                            .url(info.apkUrl)
-                            .header("User-Agent", "Jellyx.tv/${DataBuildConfig.VERSION_NAME}")
-                            .build()
+                        val request =
+                            Request.Builder()
+                                .url(info.apkUrl)
+                                .header("User-Agent", "Jellyx.tv/${DataBuildConfig.VERSION_NAME}")
+                                .build()
 
-                    httpClient.newCall(request).execute().use { response ->
-                        if (!response.isSuccessful) {
-                            throw IllegalStateException("HTTP ${response.code} al descargar actualización")
-                        }
-                        val body = response.body
-                        val totalBytes = body.contentLength()
-                        val buffer = ByteArray(64 * 1024)
-                        var downloaded = 0L
+                        httpClient.newCall(request).execute().use { response ->
+                            if (!response.isSuccessful) {
+                                throw IllegalStateException(
+                                    "HTTP ${response.code} al descargar actualización"
+                                )
+                            }
+                            val body = response.body
+                            val totalBytes = body.contentLength()
+                            val buffer = ByteArray(64 * 1024)
+                            var downloaded = 0L
 
-                        body.byteStream().use { input ->
-                            FileOutputStream(pendingFile).use { output ->
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read == -1) break
-                                    output.write(buffer, 0, read)
-                                    downloaded += read
-                                    if (totalBytes > 0L) {
-                                        _downloadProgress.value =
-                                            (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                            body.byteStream().use { input ->
+                                FileOutputStream(pendingFile).use { output ->
+                                    while (true) {
+                                        val read = input.read(buffer)
+                                        if (read == -1) break
+                                        output.write(buffer, 0, read)
+                                        downloaded += read
+                                        if (totalBytes > 0L) {
+                                            _downloadProgress.value =
+                                                (downloaded.toFloat() / totalBytes.toFloat())
+                                                    .coerceIn(0f, 1f)
+                                        }
                                     }
+                                    output.flush()
                                 }
-                                output.flush()
                             }
                         }
+
+                        if (!verifySha256IfProvided(pendingFile, info.sha256)) {
+                            pendingFile.delete()
+                            throw IllegalStateException(
+                                "La firma SHA-256 del APK descargado no coincide."
+                            )
+                        }
+
+                        if (!pendingFile.renameTo(apkFile)) {
+                            pendingFile.copyTo(apkFile, overwrite = true)
+                            pendingFile.delete()
+                        }
                     }
 
-                    if (!verifySha256IfProvided(pendingFile, info.sha256)) {
-                        pendingFile.delete()
-                        throw IllegalStateException("La firma SHA-256 del APK descargado no coincide.")
+                    _downloadProgress.value = null
+
+                    if (!context.packageManager.canRequestPackageInstalls()) {
+                        _updateError.value =
+                            "Permite 'Instalar aplicaciones desconocidas' para Jellyx.tv y vuelve a pulsar Actualizar."
+                        runCatching {
+                            val settingsIntent =
+                                Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:${context.packageName}"),
+                                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                            context.startActivity(settingsIntent)
+                        }
+                        return@withContext
                     }
 
-                    if (!pendingFile.renameTo(apkFile)) {
-                        pendingFile.copyTo(apkFile, overwrite = true)
-                        pendingFile.delete()
-                    }
-                }
-
-                _downloadProgress.value = null
-
-                if (!context.packageManager.canRequestPackageInstalls()) {
+                    val apkUri =
+                        FileProvider.getUriForFile(
+                            context,
+                            "${context.packageName}.fileprovider",
+                            apkFile,
+                        )
+                    val installIntent =
+                        Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(apkUri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    context.startActivity(installIntent)
+                } catch (e: CancellationException) {
+                    _downloadProgress.value = null
+                    throw e
+                } catch (e: Exception) {
+                    Timber.e(e, "Failed to download/install update")
+                    _downloadProgress.value = null
                     _updateError.value =
-                        "Permite 'Instalar aplicaciones desconocidas' para Jellyx.tv y vuelve a pulsar Actualizar."
-                    runCatching {
-                        val settingsIntent =
-                            Intent(
-                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                Uri.parse("package:${context.packageName}"),
-                            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                        context.startActivity(settingsIntent)
-                    }
-                    return@withContext
+                        e.localizedMessage ?: "No se pudo instalar la actualización."
                 }
-
-                val apkUri =
-                    FileProvider.getUriForFile(
-                        context,
-                        "${context.packageName}.fileprovider",
-                        apkFile,
-                    )
-                val installIntent =
-                    Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(apkUri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                context.startActivity(installIntent)
-            } catch (e: Exception) {
-                Timber.e(e, "Failed to download/install update")
-                _downloadProgress.value = null
-                _updateError.value = e.localizedMessage ?: "No se pudo instalar la actualización."
             }
         }
 

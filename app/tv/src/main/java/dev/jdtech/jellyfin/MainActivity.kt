@@ -7,8 +7,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -33,18 +37,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.jellyfin.sdk.model.api.BaseItemKind
+import timber.log.Timber
+
+val LocalSessionRevokedActive = compositionLocalOf { false }
+
+data class ExternalSearchRequest(
+    val query: String,
+    val autoPlayFirst: Boolean,
+    val nonce: Long,
+)
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     @Inject lateinit var setupRepository: SetupRepository
     @Inject lateinit var appUpdateManager: AppUpdateManager
 
-    private data class PendingVoiceSearch(val query: String, val nonce: Long)
-
     private val viewModel: MainViewModel by viewModels()
     private val isSeedReady = mutableStateOf(false)
     private val pendingDeepLinkRoute = mutableStateOf<NavKey?>(null)
-    private val pendingVoiceSearch = mutableStateOf<PendingVoiceSearch?>(null)
+    private val pendingVoiceSearch = mutableStateOf<ExternalSearchRequest?>(null)
+    private val pendingReturnHomeNonce = mutableLongStateOf(0L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,16 +100,21 @@ class MainActivity : ComponentActivity() {
             JellyxTheme(darkTheme = darkThemeOverride, accentColor = state.accentColor) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     if (!state.isLoading && isSeedReady.value) {
-                        NavigationRoot(
-                            hasServers = state.hasServers,
-                            hasCurrentServer = state.hasCurrentServer,
-                            hasCurrentUser = state.hasCurrentUser,
-                            pendingDeepLinkRoute = pendingDeepLinkRoute.value,
-                            onDeepLinkConsumed = { pendingDeepLinkRoute.value = null },
-                            pendingVoiceSearchQuery = pendingVoiceSearch.value?.query,
-                            pendingVoiceSearchNonce = pendingVoiceSearch.value?.nonce ?: 0L,
-                            onVoiceSearchConsumed = { pendingVoiceSearch.value = null },
-                        )
+                        CompositionLocalProvider(
+                            LocalSessionRevokedActive provides (state.sessionRevokedMessage != null)
+                        ) {
+                            NavigationRoot(
+                                hasServers = state.hasServers,
+                                hasCurrentServer = state.hasCurrentServer,
+                                hasCurrentUser = state.hasCurrentUser,
+                                pendingDeepLinkRoute = pendingDeepLinkRoute.value,
+                                onDeepLinkConsumed = { pendingDeepLinkRoute.value = null },
+                                pendingVoiceSearchState = pendingVoiceSearch,
+                                onVoiceSearchConsumed = { pendingVoiceSearch.value = null },
+                                pendingReturnHomeNonceState = pendingReturnHomeNonce,
+                                onReturnHomeConsumed = { pendingReturnHomeNonce.longValue = 0L },
+                            )
+                        }
                     }
                     if (!showStartupSplash && (state.isLoading || !isSeedReady.value)) {
                         JellyxLoadingLogo(modifier = Modifier.align(Alignment.Center))
@@ -128,6 +146,17 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                    if (state.sessionRevokedMessage == null) {
+                        state.globalAlert?.let { alert ->
+                            ConcurrentScreenAlertDialog(
+                                header = alert.header,
+                                message = alert.text,
+                                isBlocking = alert.isConcurrentStreamBlock,
+                                timeoutMs = alert.timeoutMs,
+                                onDismiss = { viewModel.dismissGlobalAlert() },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -148,27 +177,67 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
         if (keyCode == android.view.KeyEvent.KEYCODE_SEARCH) {
-            pendingVoiceSearch.value = PendingVoiceSearch("", System.nanoTime())
+            pendingVoiceSearch.value =
+                ExternalSearchRequest(query = "", autoPlayFirst = false, nonce = System.nanoTime())
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        when (val cmd = TvVoiceIntentParser.parseIntent(intent)) {
+        if (
+            intent?.action == Intent.ACTION_MAIN &&
+                intent.hasCategory(Intent.CATEGORY_HOME)
+        ) {
+            Timber.i("MainActivity: HOME category intent received")
+            pendingReturnHomeNonce.longValue = System.nanoTime()
+            return
+        }
+        val cmd = TvVoiceIntentParser.parseIntent(intent)
+        Timber.i(
+            "MainActivity: incoming intent action=%s data=%s parsed=%s",
+            intent?.action,
+            intent?.dataString,
+            cmd,
+        )
+        when (cmd) {
             is TvIncomingCommand.OpenItem -> {
-                pendingDeepLinkRoute.value =
-                    when (cmd.kind) {
-                        "movie" -> MovieRoute(cmd.itemId)
-                        "show" -> ShowRoute(cmd.itemId)
-                        else -> null
-                    }
+                val parsedUuid = runCatching { java.util.UUID.fromString(cmd.itemId) }.getOrNull()
+                if (parsedUuid != null) {
+                    val normalizedId = parsedUuid.toString()
+                    pendingDeepLinkRoute.value =
+                        if (cmd.startPlayback) {
+                            val itemKind =
+                                when (cmd.kind) {
+                                    "show" -> BaseItemKind.SERIES.serialName
+                                    "episode" -> BaseItemKind.EPISODE.serialName
+                                    else -> BaseItemKind.MOVIE.serialName
+                                }
+                            PlayerRoute(itemId = normalizedId, itemKind = itemKind)
+                        } else {
+                            when (cmd.kind) {
+                                "movie" -> MovieRoute(normalizedId)
+                                "show" -> ShowRoute(normalizedId)
+                                else -> null
+                            }
+                        }
+                }
             }
             is TvIncomingCommand.VoiceSearch -> {
-                pendingVoiceSearch.value = PendingVoiceSearch(cmd.query, System.nanoTime())
+                pendingVoiceSearch.value =
+                    ExternalSearchRequest(
+                        query = cmd.query,
+                        autoPlayFirst = cmd.autoPlayFirst,
+                        nonce = System.nanoTime(),
+                    )
             }
             TvIncomingCommand.OpenSearchScreen -> {
-                pendingVoiceSearch.value = PendingVoiceSearch("", System.nanoTime())
+                pendingVoiceSearch.value =
+                    ExternalSearchRequest(
+                        query = "",
+                        autoPlayFirst = false,
+                        nonce = System.nanoTime(),
+                    )
             }
             null -> Unit
         }

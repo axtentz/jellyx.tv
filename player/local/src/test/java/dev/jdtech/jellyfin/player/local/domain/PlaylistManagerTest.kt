@@ -1,10 +1,12 @@
 package dev.jdtech.jellyfin.player.local.domain
 
 import android.net.Uri
+import androidx.media3.common.MimeTypes
 import dev.jdtech.jellyfin.models.JellyxChannel
 import dev.jdtech.jellyfin.models.JellyxEpisode
 import dev.jdtech.jellyfin.models.JellyxImages
 import dev.jdtech.jellyfin.models.JellyxMediaStream
+import dev.jdtech.jellyfin.models.JellyxMovie
 import dev.jdtech.jellyfin.models.JellyxSource
 import dev.jdtech.jellyfin.models.JellyxSourceType
 import dev.jdtech.jellyfin.repository.JellyfinRepository
@@ -14,6 +16,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
+import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.test.runTest
 import org.jellyfin.sdk.model.api.BaseItemKind
@@ -25,9 +28,13 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class PlaylistManagerTest {
+    @Rule @JvmField val tempFolder = TemporaryFolder()
+
     private lateinit var repository: JellyfinRepository
     private lateinit var smartSourceSelector: SmartSourceSelector
     private lateinit var playlistManager: PlaylistManager
@@ -35,8 +42,25 @@ class PlaylistManagerTest {
     @Before
     fun setup() {
         mockkStatic(Uri::class)
-        every { Uri.parse(any()) } returns mockk(relaxed = true)
+        every { Uri.parse(any()) } answers {
+            val raw = firstArg<String>()
+            mockk<Uri>(relaxed = true) {
+                every { this@mockk.toString() } returns raw
+                every { path } returns raw.removePrefix("file://")
+            }
+        }
+        every { Uri.fromFile(any()) } answers {
+            val file = firstArg<File>()
+            mockk<Uri>(relaxed = true) {
+                every { this@mockk.toString() } returns "file://${file.path}"
+                every { path } returns file.path
+            }
+        }
         repository = mockk(relaxed = true)
+        coEvery { repository.getLocalMovie(any()) } returns null
+        coEvery { repository.getLocalEpisode(any()) } returns null
+        coEvery { repository.getLocalSeasonEpisodes(any()) } returns emptyList()
+        coEvery { repository.getLocalMediaSources(any()) } returns emptyList()
         smartSourceSelector = mockk()
         playlistManager = PlaylistManager(repository, smartSourceSelector)
     }
@@ -280,6 +304,171 @@ class PlaylistManagerTest {
 
             val noSubsItem = playlistManager.getInitialItem(epNoSubs.id, BaseItemKind.EPISODE)
             assertFalse(noSubsItem?.hasAssSubtitles == true)
+        }
+
+    @Test
+    fun `local movie skips remote getMovie and getMediaSources and normalizes file URI`() =
+        runTest {
+            val movieId = UUID.randomUUID()
+            val movieFile = tempFolder.newFile("movie.jellyx").apply { writeText("video") }
+            val localSource =
+                JellyxSource(
+                    id = "local-src",
+                    name = "Offline",
+                    type = JellyxSourceType.LOCAL,
+                    path = movieFile.absolutePath,
+                    size = movieFile.length(),
+                    mediaStreams = emptyList(),
+                )
+            val localMovie =
+                JellyxMovie(
+                    id = movieId,
+                    name = "Downloaded Movie",
+                    originalTitle = null,
+                    overview = "",
+                    sources = listOf(localSource),
+                    played = false,
+                    favorite = false,
+                    canPlay = true,
+                    canDownload = false,
+                    runtimeTicks = 0L,
+                    playbackPositionTicks = 50_000_000L,
+                    premiereDate = null,
+                    people = emptyList(),
+                    genres = emptyList(),
+                    communityRating = null,
+                    officialRating = null,
+                    status = "Ended",
+                    productionYear = 2025,
+                    endDate = null,
+                    trailer = null,
+                    images = JellyxImages(),
+                    chapters = emptyList(),
+                    trickplayInfo = null,
+                )
+
+            coEvery { repository.getLocalMovie(movieId) } returns localMovie
+            coEvery { repository.getLocalMediaSources(movieId) } returns listOf(localSource)
+            coEvery { smartSourceSelector.selectSource(listOf(localSource), null) } returns
+                localSource
+
+            val playerItem = playlistManager.getInitialItem(movieId, BaseItemKind.MOVIE)
+
+            assertNotNull(playerItem)
+            assertEquals("file://${movieFile.absolutePath}", playerItem?.mediaSourceUri)
+            coVerify(exactly = 0) { repository.getMovie(any()) }
+            coVerify(exactly = 0) { repository.getMediaSources(any(), any()) }
+        }
+
+    @Test
+    fun `local episode skips remote getEpisode getEpisodes and getMediaSources`() = runTest {
+        val seriesId = UUID.randomUUID()
+        val seasonId = UUID.randomUUID()
+        val ep = buildEpisode(UUID.randomUUID(), 1, seriesId, seasonId)
+        val epFile = tempFolder.newFile("ep1.jellyx").apply { writeText("episode") }
+        val localSource =
+            JellyxSource(
+                id = "local-ep-src",
+                name = "Offline Ep",
+                type = JellyxSourceType.LOCAL,
+                path = epFile.absolutePath,
+                size = epFile.length(),
+                mediaStreams = emptyList(),
+            )
+
+        coEvery { repository.getLocalEpisode(ep.id) } returns ep
+        coEvery { repository.getLocalSeasonEpisodes(seasonId) } returns listOf(ep)
+        coEvery { repository.getLocalMediaSources(ep.id) } returns listOf(localSource)
+        coEvery { smartSourceSelector.selectSource(listOf(localSource), null) } returns localSource
+
+        val playerItem = playlistManager.getInitialItem(ep.id, BaseItemKind.EPISODE)
+
+        assertNotNull(playerItem)
+        assertEquals(ep.id, playerItem?.itemId)
+        assertEquals("file://${epFile.absolutePath}", playerItem?.mediaSourceUri)
+        coVerify(exactly = 0) { repository.getEpisode(any()) }
+        coVerify(exactly = 0) { repository.getEpisodes(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { repository.getMediaSources(any(), any()) }
+    }
+
+    @Test
+    fun `toPlayerItem maps srt vtt ass ssa subtitles and drops unknown codecs and invalid local paths`() =
+        runTest {
+            val movieId = UUID.randomUUID()
+            val movieFile = tempFolder.newFile("film.jellyx").apply { writeText("video") }
+            val srtFile = tempFolder.newFile("sub.srt").apply { writeText("1\n00:00:01,000 --> 00:00:02,000\nHi") }
+            val vttFile = tempFolder.newFile("sub.vtt").apply { writeText("WEBVTT") }
+            val assFile = tempFolder.newFile("sub.ass").apply { writeText("[Script Info]") }
+            val ssaFile = tempFolder.newFile("sub.ssa").apply { writeText("[Script Info]") }
+            val emptyFile = tempFolder.newFile("empty.srt")
+            val missingFile = File(tempFolder.root, "missing.srt")
+            val downloadFile = tempFolder.newFile("pending.srt.download").apply { writeText("partial") }
+            val unknownFile = tempFolder.newFile("sub.pgs").apply { writeText("pgs") }
+
+            val localSource =
+                JellyxSource(
+                    id = "local-subs-src",
+                    name = "Offline",
+                    type = JellyxSourceType.LOCAL,
+                    path = movieFile.absolutePath,
+                    size = movieFile.length(),
+                    mediaStreams =
+                        listOf(
+                            buildSubtitleStream("srt", isExternal = true, path = srtFile.absolutePath),
+                            buildSubtitleStream("vtt", isExternal = true, path = vttFile.absolutePath),
+                            buildSubtitleStream("ass", isExternal = true, path = assFile.absolutePath),
+                            buildSubtitleStream("ssa", isExternal = true, path = ssaFile.absolutePath),
+                            buildSubtitleStream("pgssub", isExternal = true, path = unknownFile.absolutePath),
+                            buildSubtitleStream("srt", isExternal = true, path = emptyFile.absolutePath),
+                            buildSubtitleStream("srt", isExternal = true, path = missingFile.absolutePath),
+                            buildSubtitleStream("srt", isExternal = true, path = downloadFile.absolutePath),
+                        ),
+                )
+            val localMovie =
+                JellyxMovie(
+                    id = movieId,
+                    name = "Subbed Movie",
+                    originalTitle = null,
+                    overview = "",
+                    sources = listOf(localSource),
+                    played = false,
+                    favorite = false,
+                    canPlay = true,
+                    canDownload = false,
+                    runtimeTicks = 0L,
+                    playbackPositionTicks = 0L,
+                    premiereDate = null,
+                    people = emptyList(),
+                    genres = emptyList(),
+                    communityRating = null,
+                    officialRating = null,
+                    status = "Ended",
+                    productionYear = 2025,
+                    endDate = null,
+                    trailer = null,
+                    images = JellyxImages(),
+                    chapters = emptyList(),
+                    trickplayInfo = null,
+                )
+
+            coEvery { repository.getLocalMovie(movieId) } returns localMovie
+            coEvery { repository.getLocalMediaSources(movieId) } returns listOf(localSource)
+            coEvery { smartSourceSelector.selectSource(listOf(localSource), null) } returns
+                localSource
+
+            val playerItem = playlistManager.getInitialItem(movieId, BaseItemKind.MOVIE)
+
+            assertNotNull(playerItem)
+            assertEquals(
+                listOf(
+                    MimeTypes.APPLICATION_SUBRIP,
+                    MimeTypes.TEXT_VTT,
+                    MimeTypes.TEXT_SSA,
+                    MimeTypes.TEXT_SSA,
+                ),
+                playerItem!!.externalSubtitles.map { it.mimeType },
+            )
+            assertTrue(playerItem.hasAssSubtitles)
         }
 }
 

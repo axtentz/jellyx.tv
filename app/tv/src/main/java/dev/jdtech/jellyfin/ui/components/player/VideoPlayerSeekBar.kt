@@ -95,6 +95,7 @@ fun VideoPlayerSeekBar(
                                 KeyEvent.KEYCODE_DPAD_LEFT,
                                 KeyEvent.KEYCODE_SYSTEM_NAVIGATION_LEFT,
                                 KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                                    if (durationMs <= 0L) return@onPreviewKeyEvent false
                                     if (!isScrubbing) {
                                         seekProgress = progress.coerceIn(0f, 1f)
                                     }
@@ -113,6 +114,7 @@ fun VideoPlayerSeekBar(
                                 KeyEvent.KEYCODE_DPAD_RIGHT,
                                 KeyEvent.KEYCODE_SYSTEM_NAVIGATION_RIGHT,
                                 KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                                    if (durationMs <= 0L) return@onPreviewKeyEvent false
                                     if (!isScrubbing) {
                                         seekProgress = progress.coerceIn(0f, 1f)
                                     }

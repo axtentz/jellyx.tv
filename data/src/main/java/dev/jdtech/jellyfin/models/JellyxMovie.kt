@@ -73,7 +73,9 @@ suspend fun BaseItemDto.toJellyxMovie(
         trickplayInfo =
             trickplay
                 ?.mapNotNull { (width, info) ->
-                    info?.get(info.keys.max())?.toJellyxTrickplayInfo()?.let { width to it }
+                    info?.keys?.maxOrNull()?.let { maxWidth ->
+                        info[maxWidth]?.toJellyxTrickplayInfo()?.let { width to it }
+                    }
                 }
                 ?.toMap(),
     )
@@ -110,7 +112,7 @@ suspend fun JellyxMovieDto.toJellyxMovie(
         endDate = endDate,
         canDownload = false,
         canPlay = true,
-        sources = database.getSources(id).map { it.toJellyxSource(database) },
+        sources = sources,
         trailer = null,
         images = toLocalJellyxImages(itemId = id),
         chapters = chapters ?: emptyList(),

@@ -2,6 +2,7 @@ package dev.jdtech.jellyfin.session
 
 import dev.jdtech.jellyfin.api.JellyfinApi
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +15,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.jellyfin.sdk.api.client.exception.InvalidStatusException
+import org.jellyfin.sdk.api.sockets.SocketApiState
 import org.jellyfin.sdk.model.api.GeneralCommandMessage
 import org.jellyfin.sdk.model.api.GeneralCommandType
 import org.jellyfin.sdk.model.api.OutboundWebSocketMessage
@@ -57,10 +60,33 @@ class SessionEventManager(private val jellyfinApi: JellyfinApi) {
     val syncPlayEvents: SharedFlow<SyncPlayEvent> = _syncPlayEvents.asSharedFlow()
 
     private var listenerJob: Job? = null
+    private var stateJob: Job? = null
+    private val sessionRevokedTriggered = AtomicBoolean(false)
+    private val playerForeground = AtomicBoolean(false)
+
+    fun setPlayerForeground(active: Boolean) {
+        playerForeground.set(active)
+    }
+
+    fun isPlayerForeground(): Boolean = playerForeground.get()
 
     fun startListening() {
         if (listenerJob?.isActive == true) return
         if (jellyfinApi.api.accessToken.isNullOrBlank()) return
+
+        sessionRevokedTriggered.set(false)
+        stateJob?.cancel()
+        stateJob =
+            scope.launch {
+                jellyfinApi.api.webSocket.state.collect { state ->
+                    if (state is SocketApiState.Disconnected) {
+                        val err = state.error
+                        if (isUnauthorizedError(err)) {
+                            handleUnauthorizedError(err!!)
+                        }
+                    }
+                }
+            }
 
         listenerJob = scope.launch {
             var backoffMs = INITIAL_BACKOFF_MS
@@ -77,10 +103,7 @@ class SessionEventManager(private val jellyfinApi: JellyfinApi) {
                     throw e
                 } catch (e: Exception) {
                     if (isUnauthorizedError(e)) {
-                        Timber.w(e, "WebSocket received 401/Unauthorized; revoking session")
-                        emitSessionRevoked(
-                            "Tu sesión fue cerrada o tu acceso fue restringido por un administrador."
-                        )
+                        handleUnauthorizedError(e)
                         break
                     }
                     Timber.w(e, "WebSocket disconnected, retrying in %d ms", backoffMs)
@@ -95,13 +118,24 @@ class SessionEventManager(private val jellyfinApi: JellyfinApi) {
         _events.tryEmit(SessionAlertEvent.SessionRevoked(reason))
     }
 
-    private fun isUnauthorizedError(error: Throwable): Boolean {
-        var current: Throwable? = error
+    fun handleUnauthorizedError(error: Throwable) {
+        if (!sessionRevokedTriggered.compareAndSet(false, true)) return
+        Timber.w(error, "Session unauthorized (401/403); stopping socket & revoking session")
+        stopListening()
+        emitSessionRevoked("Tu sesión expiró o fue revocada. Inicia sesión nuevamente.")
+    }
+
+    fun isUnauthorizedError(error: Throwable?): Boolean {
+        var current = error
         while (current != null) {
+            if (current is InvalidStatusException && current.status in setOf(401, 403)) {
+                return true
+            }
             val msg = current.message.orEmpty()
             if (
-                msg.contains("401") ||
+                UNAUTHORIZED_STATUS_REGEX.containsMatchIn(msg) ||
                     msg.contains("Unauthorized", ignoreCase = true) ||
+                    msg.contains("Forbidden", ignoreCase = true) ||
                     msg.contains("Invalid token", ignoreCase = true)
             ) {
                 return true
@@ -114,6 +148,8 @@ class SessionEventManager(private val jellyfinApi: JellyfinApi) {
     fun stopListening() {
         listenerJob?.cancel()
         listenerJob = null
+        stateJob?.cancel()
+        stateJob = null
     }
 
     internal fun handleSocketMessage(message: OutboundWebSocketMessage): SessionAlertEvent? {
@@ -167,6 +203,7 @@ class SessionEventManager(private val jellyfinApi: JellyfinApi) {
     companion object {
         private const val INITIAL_BACKOFF_MS = 1_000L
         private const val MAX_BACKOFF_MS = 30_000L
+        private val UNAUTHORIZED_STATUS_REGEX = Regex("\\b(401|403)\\b")
         private val CONCURRENT_KEYWORDS =
             listOf(
                 "pantalla",

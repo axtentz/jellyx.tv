@@ -24,6 +24,7 @@ constructor(@ApplicationContext private val context: Context) : NetworkBandwidth
         OkHttpClient.Builder()
             .connectTimeout(350, TimeUnit.MILLISECONDS)
             .readTimeout(350, TimeUnit.MILLISECONDS)
+            .callTimeout(500, TimeUnit.MILLISECONDS)
             .build()
 
     override suspend fun estimateBandwidthBps(probeUrl: String?): Long =

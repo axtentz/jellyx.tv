@@ -22,8 +22,11 @@ import coil3.request.crossfade
 import coil3.svg.SvgDecoder
 import com.google.android.material.color.DynamicColors
 import dagger.hilt.android.HiltAndroidApp
+import dev.jdtech.jellyfin.database.ServerDatabaseDao
 import dev.jdtech.jellyfin.logging.JellyxDiagnosticLogger
 import dev.jdtech.jellyfin.settings.domain.AppPreferences
+import dev.jdtech.jellyfin.telemetry.DebugTelemetry
+import dev.jdtech.jellyfin.telemetry.DebugTelemetryConfig
 import dev.jdtech.jellyfin.work.MpvCleanupWorker
 import dev.jdtech.jellyfin.work.SyncWorker
 import dev.jdtech.jellyfin.work.UpdateCheckWorker
@@ -35,6 +38,8 @@ import timber.log.Timber
 @HiltAndroidApp
 class BaseApplication : Application(), Configuration.Provider, SingletonImageLoader.Factory {
     @Inject lateinit var appPreferences: AppPreferences
+
+    @Inject lateinit var database: ServerDatabaseDao
 
     @Inject lateinit var workerFactory: HiltWorkerFactory
 
@@ -48,6 +53,26 @@ class BaseApplication : Application(), Configuration.Provider, SingletonImageLoa
             Timber.plant(Timber.DebugTree())
         }
         JellyxDiagnosticLogger.install(this, BuildConfig.DEBUG, "mobile")
+        if (BuildConfig.TELEMETRY_ENABLED) {
+            DebugTelemetry.install(
+                context = this,
+                config =
+                    DebugTelemetryConfig(
+                        enabled = true,
+                        baseUrl = BuildConfig.TELEMETRY_URL,
+                        keyId = BuildConfig.TELEMETRY_KEY_ID,
+                        secret = BuildConfig.TELEMETRY_SECRET,
+                        platform = "android-mobile",
+                        isTv = false,
+                        appVersion = "${BuildConfig.VERSION_NAME}-debug",
+                    ),
+                usernameProvider = {
+                    val serverId = appPreferences.getValue(appPreferences.currentServer)
+                    if (serverId.isNullOrBlank()) null
+                    else database.getServerCurrentUser(serverId)?.name
+                },
+            )
+        }
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             val mode =

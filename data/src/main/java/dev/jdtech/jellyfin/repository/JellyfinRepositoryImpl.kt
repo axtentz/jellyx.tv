@@ -1105,6 +1105,7 @@ class JellyfinRepositoryImpl(
                                                 listOf(
                                                     SubtitleProfile("srt", SubtitleDeliveryMethod.EXTERNAL),
                                                     SubtitleProfile("ass", SubtitleDeliveryMethod.EXTERNAL),
+                                                    SubtitleProfile("ssa", SubtitleDeliveryMethod.EXTERNAL),
                                                 ),
                                         ),
                                     maxStreamingBitrate = 1_000_000_000,

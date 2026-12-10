@@ -781,6 +781,9 @@ class PlayerActivity : BasePlayerActivity() {
                             is PlayerEvents.NavigateBack -> finishPlayback()
                             is PlayerEvents.PlayerSwitched -> {
                                 binding.playerView.player?.removeListener(playerUiListener)
+                                binding.playerView.player = null
+                                releaseMediaSession()
+                                viewModel.releaseSupersededPlayer(event.previousPlayer)
                                 binding.playerView.player = event.newPlayer
                                 event.newPlayer.addListener(playerUiListener)
                                 if (

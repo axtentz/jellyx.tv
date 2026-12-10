@@ -26,4 +26,7 @@ data class PlayerItem(
     val totalSourcesCount: Int = 1,
     val liveStreamId: String? = null,
     val hasAssSubtitles: Boolean = false,
+    val videoCodec: String? = null,
+    val audioCodec: String? = null,
+    val isDolbyVision: Boolean = false,
 ) : Parcelable

@@ -21,6 +21,8 @@ import javax.inject.Inject
 import org.jellyfin.sdk.model.api.BaseItemKind
 import org.jellyfin.sdk.model.api.ItemFields
 import org.jellyfin.sdk.model.api.MediaStreamType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 
 class PlaylistManager
@@ -391,7 +393,12 @@ internal constructor(
                         mimeType,
                     )
                 }
-        val hasAssSubtitles = PlayerEngineSelector.hasAssOrSsaSubtitles(mediaSource.mediaStreams)
+        val hasAssSubtitles =
+            PlayerEngineSelector.hasAssOrSsaSubtitles(mediaSource.mediaStreams) ||
+                (mediaSource.type == JellyxSourceType.LOCAL &&
+                    withContext(Dispatchers.IO) {
+                        LocalMediaSubtitleInspector.hasEmbeddedAssOrSsaSubtitles(mediaSource.path)
+                    })
         val trickplayInfo =
             when (this) {
                 is JellyxSources -> {
@@ -430,6 +437,11 @@ internal constructor(
             totalSourcesCount = mediaSources.size,
             liveStreamId = mediaSource.liveStreamId,
             hasAssSubtitles = hasAssSubtitles,
+            videoCodec = videoStream?.codec?.takeIf { it.isNotBlank() },
+            audioCodec = audioStream?.codec?.takeIf { it.isNotBlank() },
+            isDolbyVision =
+                !videoStream?.videoDoViTitle.isNullOrBlank() ||
+                    videoStream?.videoRangeType?.serialName?.contains("DOVI", ignoreCase = true) == true,
         )
     }
 

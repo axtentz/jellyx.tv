@@ -159,6 +159,14 @@ class DownloaderImpl(
             database.insertSource(sourceDto.copy(downloadId = downloadId))
             database.insertUserData(item.toJellyxUserDataDto(jellyfinRepository.getUserId()))
 
+            for (embeddedStream in source.mediaStreams.filter { !it.isExternal }) {
+                database.insertMediaStream(
+                    embeddedStream
+                        .toJellyxMediaStreamDto(UUID.randomUUID(), source.id, "")
+                        .copy(downloadId = null)
+                )
+            }
+
             val subIds = mutableListOf<String>()
             val subUrls = mutableListOf<String>()
             val subPendingPaths = mutableListOf<String>()
@@ -296,7 +304,9 @@ class DownloaderImpl(
 
         val mediaStreams = database.getMediaStreamsBySourceId(source.id)
         for (mediaStream in mediaStreams) {
-            File(mediaStream.path).delete()
+            if (mediaStream.isExternal && mediaStream.path.isNotBlank()) {
+                File(mediaStream.path).delete()
+            }
         }
         database.deleteMediaStreamsBySourceId(source.id)
 

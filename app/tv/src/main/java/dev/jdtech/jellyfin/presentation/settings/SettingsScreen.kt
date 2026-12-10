@@ -31,6 +31,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +63,9 @@ import dev.jdtech.jellyfin.BuildConfig
 import dev.jdtech.jellyfin.TvLauncherHelper
 import dev.jdtech.jellyfin.core.R as CoreR
 import dev.jdtech.jellyfin.logging.JellyxDiagnosticLogger
+import dev.jdtech.jellyfin.telemetry.DebugTelemetry
+import dev.jdtech.jellyfin.telemetry.ManualReportResult
+import kotlinx.coroutines.launch
 import dev.jdtech.jellyfin.presentation.settings.components.SettingsGroupCard
 import dev.jdtech.jellyfin.presentation.theme.JellyxTheme
 import dev.jdtech.jellyfin.presentation.theme.spacings
@@ -418,6 +422,44 @@ private fun SettingsScreenLayout(
                             ) {
                                 Text(
                                     text = "Ver log en pantalla",
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                            }
+                        }
+                        var isSendingTelemetry by remember { mutableStateOf(false) }
+                        val telemetryScope = rememberCoroutineScope()
+                        Surface(
+                            onClick = {
+                                if (isSendingTelemetry) return@Surface
+                                isSendingTelemetry = true
+                                telemetryScope.launch {
+                                    val result = DebugTelemetry.sendManualReport("Manual report from Settings (TV)")
+                                    isSendingTelemetry = false
+                                    val msg =
+                                        when (result) {
+                                            is ManualReportResult.Sent -> "Reporte debug enviado"
+                                            is ManualReportResult.IgnoredByAllowlist -> "Servidor ignoró el reporte (allowlist)"
+                                            is ManualReportResult.MissingCredentials -> "Faltan credenciales de telemetría"
+                                            is ManualReportResult.CircuitBreakerOpen -> "Envío pausado (${result.remainingMinutes} min)"
+                                            is ManualReportResult.Disabled -> "Telemetría deshabilitada"
+                                            is ManualReportResult.Failed -> "Error al enviar: ${result.reason}"
+                                        }
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            },
+                            shape = actionCardShape,
+                            colors = actionCardColors,
+                            border = actionCardBorder,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(16.dp),
+                            ) {
+                                Text(
+                                    text =
+                                        if (isSendingTelemetry) "Enviando..."
+                                        else "Enviar reporte debug",
                                     style = MaterialTheme.typography.titleSmall,
                                 )
                             }

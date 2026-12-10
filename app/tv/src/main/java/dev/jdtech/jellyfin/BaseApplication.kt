@@ -16,8 +16,11 @@ import coil3.request.CachePolicy
 import coil3.request.crossfade
 import coil3.svg.SvgDecoder
 import dagger.hilt.android.HiltAndroidApp
+import dev.jdtech.jellyfin.database.ServerDatabaseDao
 import dev.jdtech.jellyfin.logging.JellyxDiagnosticLogger
 import dev.jdtech.jellyfin.settings.domain.AppPreferences
+import dev.jdtech.jellyfin.telemetry.DebugTelemetry
+import dev.jdtech.jellyfin.telemetry.DebugTelemetryConfig
 import dev.jdtech.jellyfin.work.UpdateCheckWorker
 import javax.inject.Inject
 import kotlin.time.ExperimentalTime
@@ -27,6 +30,7 @@ import timber.log.Timber
 @HiltAndroidApp
 class BaseApplication : Application(), Configuration.Provider, SingletonImageLoader.Factory {
     @Inject lateinit var appPreferences: AppPreferences
+    @Inject lateinit var database: ServerDatabaseDao
     @Inject lateinit var workerFactory: HiltWorkerFactory
 
     override val workManagerConfiguration: Configuration
@@ -37,6 +41,26 @@ class BaseApplication : Application(), Configuration.Provider, SingletonImageLoa
         if (BuildConfig.DEBUG) {
             Timber.plant(Timber.DebugTree())
             JellyxDiagnosticLogger.install(this, BuildConfig.DEBUG, "tv")
+        }
+        if (BuildConfig.TELEMETRY_ENABLED) {
+            DebugTelemetry.install(
+                context = this,
+                config =
+                    DebugTelemetryConfig(
+                        enabled = true,
+                        baseUrl = BuildConfig.TELEMETRY_URL,
+                        keyId = BuildConfig.TELEMETRY_KEY_ID,
+                        secret = BuildConfig.TELEMETRY_SECRET,
+                        platform = "android-tv",
+                        isTv = true,
+                        appVersion = "${BuildConfig.VERSION_NAME}-debug",
+                    ),
+                usernameProvider = {
+                    val serverId = appPreferences.getValue(appPreferences.currentServer)
+                    if (serverId.isNullOrBlank()) null
+                    else database.getServerCurrentUser(serverId)?.name
+                },
+            )
         }
         runCatching {
             UpdateCheckWorker.schedulePeriodicCheck(WorkManager.getInstance(applicationContext))

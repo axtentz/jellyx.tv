@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose.compiler)
@@ -30,10 +32,49 @@ android {
     }
 
     buildTypes {
+        val localProperties =
+            Properties().apply {
+                val propsFile = rootProject.file("local.properties")
+                if (propsFile.exists()) {
+                    propsFile.inputStream().use { load(it) }
+                }
+            }
+        val telemetryUrl =
+            (localProperties
+                    .getProperty("JELLYXTV_DEBUG_TELEMETRY_URL")
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() } ?: "https://telemetry.jellyxtv.duckdns.org")
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+        val telemetryKeyId =
+            localProperties
+                .getProperty("JELLYXTV_DEBUG_KEY_ID")
+                ?.trim()
+                .orEmpty()
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+        val telemetrySecret =
+            localProperties
+                .getProperty("JELLYXTV_DEBUG_SECRET")
+                ?.trim()
+                .orEmpty()
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+
         named("debug") {
             applicationIdSuffix = ".debug"
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             resValue("string", "search_suggest_authority", "tv.jellyx.app.tv.debug.search")
             resValue("string", "tv_app_package_id", "tv.jellyx.app.tv.debug")
+            buildConfigField("boolean", "TELEMETRY_ENABLED", "true")
+            buildConfigField("String", "TELEMETRY_URL", "\"$telemetryUrl\"")
+            buildConfigField("String", "TELEMETRY_KEY_ID", "\"$telemetryKeyId\"")
+            buildConfigField("String", "TELEMETRY_SECRET", "\"$telemetrySecret\"")
         }
         named("release") {
             isMinifyEnabled = true
@@ -42,6 +83,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            buildConfigField("boolean", "TELEMETRY_ENABLED", "false")
+            buildConfigField("String", "TELEMETRY_URL", "\"\"")
+            buildConfigField("String", "TELEMETRY_KEY_ID", "\"\"")
+            buildConfigField("String", "TELEMETRY_SECRET", "\"\"")
         }
         register("staging") {
             initWith(getByName("release"))
@@ -72,6 +117,12 @@ android {
         includeInApk = false
         // Disables dependency metadata when building Android App Bundles.
         includeInBundle = false
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        variant.packaging.dex.useLegacyPackaging.set(true)
     }
 }
 

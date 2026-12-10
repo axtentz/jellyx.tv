@@ -240,10 +240,15 @@ fun PlayerScreen(
         }
     }
 
+    var pendingReleasePlayer by remember { mutableStateOf<Player?>(null) }
+
     LaunchedEffect(Unit) {
         viewModel.eventsChannelFlow.collect { event ->
             when (event) {
-                is PlayerEvents.PlayerSwitched -> activePlayer = event.newPlayer
+                is PlayerEvents.PlayerSwitched -> {
+                    pendingReleasePlayer = event.previousPlayer
+                    activePlayer = event.newPlayer
+                }
                 is PlayerEvents.NavigateBack -> onNavigateBack()
                 else -> Unit
             }
@@ -666,6 +671,9 @@ fun PlayerScreen(
             },
             update = {
                 if (it.player !== activePlayer) {
+                    it.player = null
+                    viewModel.releaseSupersededPlayer(pendingReleasePlayer)
+                    pendingReleasePlayer = null
                     it.player = activePlayer
                 }
                 when (lifecycle) {

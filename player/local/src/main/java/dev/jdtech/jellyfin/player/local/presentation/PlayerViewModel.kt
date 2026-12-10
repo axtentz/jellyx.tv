@@ -69,6 +69,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jellyfin.sdk.model.api.BaseItemKind
 import org.jellyfin.sdk.model.api.SendCommandType
+import dev.jdtech.jellyfin.telemetry.DebugTelemetry
+import dev.jdtech.jellyfin.telemetry.TelemetryErrorContext
+import dev.jdtech.jellyfin.telemetry.TelemetryPlaybackContext
 import timber.log.Timber
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -148,6 +151,10 @@ internal constructor(
             )
         )
     val uiState = _uiState.asStateFlow()
+
+    private var adjacentEpisodesJob: Job? = null
+    private val supersededPlayersPendingRelease: MutableSet<Player> =
+        java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
 
     private val eventsChannel = Channel<PlayerEvents>(Channel.BUFFERED)
     val eventsChannelFlow = eventsChannel.receiveAsFlow()
@@ -370,6 +377,35 @@ internal constructor(
             .build()
     }
 
+    fun releaseSupersededPlayer(oldPlayer: Player?) {
+        if (oldPlayer == null) return
+        val shouldRelease =
+            synchronized(supersededPlayersPendingRelease) {
+                supersededPlayersPendingRelease.remove(oldPlayer)
+            }
+        if (shouldRelease) {
+            runCatching {
+                oldPlayer.stop()
+                oldPlayer.release()
+            }
+        }
+    }
+
+    private fun handOffSupersededPlayer(oldPlayer: Player, newPlayer: Player) {
+        runCatching {
+            oldPlayer.removeListener(this)
+            oldPlayer.playWhenReady = false
+        }
+        synchronized(supersededPlayersPendingRelease) {
+            supersededPlayersPendingRelease.add(oldPlayer)
+        }
+        eventsChannel.trySend(PlayerEvents.PlayerSwitched(newPlayer, oldPlayer))
+        viewModelScope.launch {
+            delay(1_000L)
+            releaseSupersededPlayer(oldPlayer)
+        }
+    }
+
     private fun selectEngineDecision(startItem: PlayerItem): PlayerEngineDecision {
         return PlayerEngineSelector.selectEngine(
             configuredBackend = appPreferences.getValue(appPreferences.playerBackend),
@@ -410,12 +446,7 @@ internal constructor(
                     player = nextMpv
                     appliedSessionTrackKey = null
                     player.addListener(this)
-                    eventsChannel.trySend(PlayerEvents.PlayerSwitched(nextMpv))
-                    runCatching {
-                        previousPlayer.removeListener(this)
-                        previousPlayer.stop()
-                        previousPlayer.release()
-                    }
+                    handOffSupersededPlayer(previousPlayer, nextMpv)
                 }
             }
         } else if (decision == PlayerEngineDecision.EXOPLAYER) {
@@ -427,12 +458,7 @@ internal constructor(
                 mpvFallbackReason = null
                 appliedSessionTrackKey = null
                 player.addListener(this)
-                eventsChannel.trySend(PlayerEvents.PlayerSwitched(nextExo))
-                runCatching {
-                    previousPlayer.removeListener(this)
-                    previousPlayer.stop()
-                    previousPlayer.release()
-                }
+                handOffSupersededPlayer(previousPlayer, nextExo)
             } else if (player is ExoPlayer) {
                 mpvDirectReason = null
             }
@@ -477,6 +503,7 @@ internal constructor(
         initializeJob?.cancel()
         bufferingWatchdogJob?.cancel()
         transitionJob?.cancel()
+        adjacentEpisodesJob?.cancel()
         errorRecoveryJob?.cancel()
         liveReconnectJob?.cancel()
         runCatching { player.pause() }
@@ -557,6 +584,7 @@ internal constructor(
         lastLiveEpgRefreshMs = 0L
         initializeJob?.cancel()
         transitionJob?.cancel()
+        adjacentEpisodesJob?.cancel()
         bufferingWatchdogJob?.cancel()
         errorRecoveryJob?.cancel()
         neighborsLoadedForItemId = null
@@ -686,15 +714,56 @@ internal constructor(
                         ) {
                             val reason = if (isLive) "LIVE_TIMEOUT_18S" else "VOD_TIMEOUT_26S"
                             Timber.w("ExoPlayer startup timed out (%s); failing over to libmpv", reason)
+                            DebugTelemetry.reportPlaybackTimeout(
+                                playback = buildTelemetryPlaybackContext(items.getOrNull(currentMediaItemIndex)),
+                                domain = "exoplayer",
+                                timeoutMs = baseTimeoutMs + graceMs,
+                            )
                             failoverToMpv(reason)
                         }
                     } else {
                         val reason = if (isLive) "LIVE_TIMEOUT_10S" else "VOD_TIMEOUT_18S"
                         Timber.w("ExoPlayer startup stalled (%s); failing over to libmpv", reason)
+                        DebugTelemetry.reportPlaybackTimeout(
+                            playback = buildTelemetryPlaybackContext(items.getOrNull(currentMediaItemIndex)),
+                            domain = "exoplayer",
+                            timeoutMs = baseTimeoutMs,
+                        )
                         failoverToMpv(reason)
                     }
                 }
             }
+    }
+
+    private fun buildTelemetryPlaybackContext(item: PlayerItem?): TelemetryPlaybackContext? {
+        val target = item ?: items.getOrNull(currentMediaItemIndex) ?: return null
+        val playMethod =
+            when {
+                isLocalPlaybackUri(target.mediaSourceUri) -> "LocalDownload"
+                target.isLiveTv -> "LiveTv"
+                else -> "DirectPlay"
+            }
+        return TelemetryPlaybackContext(
+            itemId = target.itemId.toString(),
+            itemName = target.name,
+            playMethod = playMethod,
+            videoCodec = target.videoCodec,
+            audioCodec = target.audioCodec,
+            isDolbyVision = target.isDolbyVision,
+        )
+    }
+
+    private fun extractHttpStatusCode(error: PlaybackException): Int? {
+        var cause: Throwable? = error.cause
+        var depth = 0
+        while (cause != null && depth < 6) {
+            if (cause is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+                return cause.responseCode
+            }
+            cause = cause.cause
+            depth++
+        }
+        return null
     }
 
     private fun failoverToMpv(reason: String) {
@@ -703,6 +772,7 @@ internal constructor(
         mpvFallbackReason = reason
         bufferingWatchdogJob?.cancel()
         transitionJob?.cancel()
+        adjacentEpisodesJob?.cancel()
 
         val oldPlayer = player
         val currentMediaId = oldPlayer.currentMediaItem?.mediaId
@@ -718,6 +788,12 @@ internal constructor(
             targetItem?.itemId?.toString() ?: "unknown",
             targetItem?.isLiveTv == true,
             resumePos,
+        )
+        DebugTelemetry.reportPlayerFailover(
+            playback = buildTelemetryPlaybackContext(targetItem),
+            reason = reason,
+            fromDomain = "exoplayer",
+            toDomain = "libmpv",
         )
 
         val mpvPlayer =
@@ -736,15 +812,7 @@ internal constructor(
         appliedSessionTrackKey = null
         neighborsLoadedForItemId = null
         player.addListener(this)
-        eventsChannel.trySend(PlayerEvents.PlayerSwitched(mpvPlayer))
-
-        try {
-            oldPlayer.removeListener(this)
-            oldPlayer.stop()
-            oldPlayer.release()
-        } catch (e: Exception) {
-            Timber.w(e, "Error releasing ExoPlayer during MPV failover")
-        }
+        handOffSupersededPlayer(oldPlayer, mpvPlayer)
 
         if (targetItem?.isLiveTv == true) {
             playbackSpeed = 1f
@@ -760,7 +828,7 @@ internal constructor(
             items = mutableListOf(targetItem)
             currentMediaItemIndex = 0
             playlistManager.resetLoadedNeighbors(targetItem.itemId)
-            player.setMediaItems(listOf(targetItem.toMediaItem()), 0, resumePos)
+            player.setMediaItems(mutableListOf(targetItem.toMediaItem()), 0, resumePos)
             player.prepare()
             player.play()
         }
@@ -845,6 +913,7 @@ internal constructor(
 
         initializeJob?.cancel()
         transitionJob?.cancel()
+        adjacentEpisodesJob?.cancel()
         bufferingWatchdogJob?.cancel()
         errorRecoveryJob?.cancel()
         liveReconnectJob?.cancel()
@@ -990,6 +1059,7 @@ internal constructor(
         neighborsLoadedForItemId = null
         savedStateHandle["mediaItemIndex"] = player.currentMediaItemIndex
         transitionJob?.cancel()
+        adjacentEpisodesJob?.cancel()
         transitionJob =
             viewModelScope.launch {
                 try {
@@ -1000,6 +1070,26 @@ internal constructor(
                             ?: return@launch
 
                     currentMediaItemIndex = items.indexOf(item).coerceAtLeast(0)
+                    if (
+                        player is ExoPlayer &&
+                            !hasFailedOverToMpv &&
+                            selectEngineDecision(item) == PlayerEngineDecision.MPV_ASS_SUBTITLES
+                    ) {
+                        applyDirectEngineSelection(item, PlayerEngineDecision.MPV_ASS_SUBTITLES)
+                        if (player is MPVPlayer) {
+                            items = mutableListOf(item)
+                            currentMediaItemIndex = 0
+                            playlistManager.resetLoadedNeighbors(item.itemId)
+                            player.setMediaItems(
+                                mutableListOf(item.toMediaItem()),
+                                0,
+                                item.playbackPosition,
+                            )
+                            player.prepare()
+                            player.play()
+                            return@launch
+                        }
+                    }
                     lastKnownPlaybackPositionMs =
                         item.playbackPosition.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
                     savedStateHandle["position"] = lastKnownPlaybackPositionMs
@@ -1115,9 +1205,13 @@ internal constructor(
         if (neighborsLoadedForItemId == activeItemId) return
         neighborsLoadedForItemId = activeItemId
 
-        viewModelScope.launch {
+        adjacentEpisodesJob?.cancel()
+        adjacentEpisodesJob =
+            viewModelScope.launch {
+            if (!isActive || isBlockedByConcurrentLimit) return@launch
             var insertedNext = false
             val nextItem = playlistManager.getNextPlayerItem()
+            if (!isActive || isBlockedByConcurrentLimit) return@launch
             if (
                 nextItem != null &&
                     (items.getOrNull(currentMediaItemIndex)?.itemId == activeItemId ||
@@ -1134,6 +1228,7 @@ internal constructor(
             }
 
             val previousItem = playlistManager.getPreviousPlayerItem()
+            if (!isActive || isBlockedByConcurrentLimit) return@launch
             if (
                 previousItem != null &&
                     (items.getOrNull(currentMediaItemIndex)?.itemId == activeItemId ||
@@ -1316,6 +1411,23 @@ internal constructor(
                 ?: _uiState.value.currentItemId
                 ?: items.getOrNull(currentMediaItemIndex)?.itemId
 
+        val errorDomain = if (player is MPVPlayer) "libmpv" else "exoplayer"
+        val errorItem =
+            items.firstOrNull { it.itemId == currentMediaId }
+                ?: items.getOrNull(currentMediaItemIndex)
+        DebugTelemetry.reportPlaybackError(
+            playback = buildTelemetryPlaybackContext(errorItem),
+            error =
+                TelemetryErrorContext(
+                    code = error.errorCodeName,
+                    message = error.localizedMessage ?: error.message ?: error.errorCodeName,
+                    domain = errorDomain,
+                    httpStatus = extractHttpStatusCode(error),
+                    isFatal = player is MPVPlayer || hasFailedOverToMpv,
+                ),
+            throwable = error,
+        )
+
         val isRecoverableHttpOrNetworkError =
             error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
                 error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
@@ -1333,6 +1445,7 @@ internal constructor(
             val targetItem = items.firstOrNull { it.itemId == currentMediaId }
             val resumePos = resolveResumePositionMs(player, targetItem)
             bufferingWatchdogJob?.cancel()
+            adjacentEpisodesJob?.cancel()
             errorRecoveryJob?.cancel()
             errorRecoveryJob =
                 viewModelScope.launch {
@@ -1352,7 +1465,7 @@ internal constructor(
                         currentMediaItemIndex = 0
                         neighborsLoadedForItemId = null
                         playlistManager.resetLoadedNeighbors(currentMediaId)
-                        player.setMediaItems(listOf(refreshedItem.toMediaItem()), 0, resumePos)
+                        player.setMediaItems(mutableListOf(refreshedItem.toMediaItem()), 0, resumePos)
                         player.prepare()
                         player.play()
                         startBufferingWatchdogIfNeeded()
@@ -1557,7 +1670,20 @@ internal constructor(
     override fun onCleared() {
         super.onCleared()
         Timber.d("Clearing Player ViewModel")
+        adjacentEpisodesJob?.cancel()
         sessionEventManager.setPlayerForeground(false)
+        val pendingPlayers =
+            synchronized(supersededPlayersPendingRelease) {
+                supersededPlayersPendingRelease.toList().also {
+                    supersededPlayersPendingRelease.clear()
+                }
+            }
+        pendingPlayers.forEach { oldPlayer ->
+            runCatching {
+                oldPlayer.stop()
+                oldPlayer.release()
+            }
+        }
         releasePlayer()
     }
 
@@ -2180,5 +2306,8 @@ sealed interface PlayerEvents {
 
     data class IsPlayingChanged(val isPlaying: Boolean) : PlayerEvents
 
-    data class PlayerSwitched(val newPlayer: Player) : PlayerEvents
+    data class PlayerSwitched(
+        val newPlayer: Player,
+        val previousPlayer: Player? = null,
+    ) : PlayerEvents
 }

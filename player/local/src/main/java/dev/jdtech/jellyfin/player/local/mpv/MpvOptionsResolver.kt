@@ -18,9 +18,20 @@ internal object MpvOptionsResolver {
         sdkInt: Int,
         apiQ: Int = 29,
     ): String {
+        if ("," in audioOutput) return audioOutput
         val useAudioTrackFallback =
             isLowRamDevice || (totalRamMb in 1L..LOW_END_RAM_THRESHOLD_MB) || sdkInt <= apiQ
-        return if (useAudioTrackFallback && audioOutput == "aaudio") "audiotrack" else audioOutput
+        return when (audioOutput) {
+            "aaudio" ->
+                if (useAudioTrackFallback) {
+                    "audiotrack,opensles,aaudio"
+                } else {
+                    "aaudio,audiotrack,opensles"
+                }
+            "audiotrack" -> "audiotrack,opensles,aaudio"
+            "opensles" -> "opensles,audiotrack,aaudio"
+            else -> audioOutput
+        }
     }
 
     fun resolveEffectiveHwDec(hwDec: String): String =

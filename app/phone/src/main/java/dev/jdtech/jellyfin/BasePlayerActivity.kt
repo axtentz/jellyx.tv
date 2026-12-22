@@ -85,6 +85,11 @@ abstract class BasePlayerActivity : AppCompatActivity() {
         isActivityStarted = false
         super.onStop()
 
+        if (!isChangingConfigurations && !isInPictureInPictureMode) {
+            viewModel.player.playWhenReady = false
+            viewModel.player.pause()
+        }
+
         runCatching { mediaSession?.release() }
         mediaSession = null
 

@@ -1,17 +1,76 @@
 package dev.jdtech.jellyfin.telemetry
 
+import android.content.Context
+import io.mockk.every
+import io.mockk.mockk
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class DebugTelemetryTest {
+    @Rule @JvmField val tempFolder = TemporaryFolder()
+
+    @After
+    fun tearDown() {
+        DebugTelemetry.config = null
+        DebugTelemetry.httpClient = null
+        DebugTelemetry.circuitBreaker = TelemetryCircuitBreaker()
+        DebugTelemetry.usernameProvider = null
+        DebugTelemetry.lastKnownUsername = null
+    }
+
+    private fun testConfig() =
+        DebugTelemetryConfig(
+            enabled = true,
+            baseUrl = "https://telemetry.jellyxtv.duckdns.org",
+            keyId = "key-1",
+            secret = "sec-1",
+            platform = "android-mobile",
+            isTv = false,
+            appVersion = "1.0.0-debug",
+        )
+
+    private fun mockClientReturning(code: Int, bodyJson: String): OkHttpClient {
+        val jsonMedia = "application/json; charset=utf-8".toMediaType()
+        val client = mockk<OkHttpClient>()
+        every { client.newCall(any()) } answers {
+            val req = firstArg<Request>()
+            val call = mockk<Call>()
+            every { call.execute() } answers {
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message("HTTP $code")
+                    .body(bodyJson.toResponseBody(jsonMedia))
+                    .build()
+            }
+            call
+        }
+        return client
+    }
     @Test
     fun `signer builds exact canonical string and HMAC-SHA256 hex`() {
         val body = """{"hello":"world"}""".toByteArray(Charsets.UTF_8)
@@ -114,6 +173,226 @@ class DebugTelemetryTest {
         assertEquals(502, obj["error"]!!.jsonObject["http_status"]!!.jsonPrimitive.int)
         assertFalse(obj["error"]!!.jsonObject["message"]!!.jsonPrimitive.content.contains("mysecret"))
         assertEquals(2, obj["client_logs"]!!.jsonArray.size)
+    }
+
+    @Test
+    fun `buildEventPayloadJson bounds itemName error message and httpStatus`() {
+        val cfg = testConfig()
+        val longName = "A".repeat(400)
+        val longMessage = "B".repeat(3000)
+
+        val outOfRangeLow =
+            Json.parseToJsonElement(
+                    DebugTelemetry.buildEventPayloadJson(
+                        config = cfg,
+                        deviceId = "dev1",
+                        username = "axel",
+                        severity = "ERROR",
+                        eventType = "playback_error",
+                        playback = TelemetryPlaybackContext(itemName = longName),
+                        error =
+                            TelemetryErrorContext(
+                                code = "ERR",
+                                message = longMessage,
+                                domain = "exoplayer",
+                                httpStatus = 99,
+                            ),
+                        clientLogs = emptyList(),
+                        stacktrace = null,
+                    )
+                )
+                .jsonObject
+
+        assertEquals(256, outOfRangeLow["playback"]!!.jsonObject["item_name"]!!.jsonPrimitive.content.length)
+        assertEquals(2048, outOfRangeLow["error"]!!.jsonObject["message"]!!.jsonPrimitive.content.length)
+        assertNull(outOfRangeLow["error"]!!.jsonObject["http_status"])
+
+        val outOfRangeHigh =
+            Json.parseToJsonElement(
+                    DebugTelemetry.buildEventPayloadJson(
+                        config = cfg,
+                        deviceId = "dev1",
+                        username = "axel",
+                        severity = "ERROR",
+                        eventType = "playback_error",
+                        playback = null,
+                        error =
+                            TelemetryErrorContext(
+                                code = "ERR",
+                                message = "msg",
+                                domain = "exoplayer",
+                                httpStatus = 600,
+                            ),
+                        clientLogs = emptyList(),
+                        stacktrace = null,
+                    )
+                )
+                .jsonObject
+        assertNull(outOfRangeHigh["error"]!!.jsonObject["http_status"])
+
+        val boundaryOk =
+            Json.parseToJsonElement(
+                    DebugTelemetry.buildEventPayloadJson(
+                        config = cfg,
+                        deviceId = "dev1",
+                        username = "axel",
+                        severity = "ERROR",
+                        eventType = "playback_error",
+                        playback = null,
+                        error =
+                            TelemetryErrorContext(
+                                code = "ERR",
+                                message = "msg",
+                                domain = "exoplayer",
+                                httpStatus = 100,
+                            ),
+                        clientLogs = emptyList(),
+                        stacktrace = null,
+                    )
+                )
+                .jsonObject
+        assertEquals(100, boundaryOk["error"]!!.jsonObject["http_status"]!!.jsonPrimitive.int)
+    }
+
+    @Test
+    fun `postEvent classifies HTTP 202 accepted as Sent and ignored as IgnoredByAllowlist`() {
+        val cfg = testConfig()
+        DebugTelemetry.circuitBreaker = TelemetryCircuitBreaker()
+
+        DebugTelemetry.httpClient = mockClientReturning(202, """{"status":"accepted"}""")
+        assertEquals(ManualReportResult.Sent, DebugTelemetry.postEvent(cfg, "{}"))
+
+        DebugTelemetry.httpClient = mockClientReturning(202, """{"status":"ignored"}""")
+        assertEquals(ManualReportResult.IgnoredByAllowlist, DebugTelemetry.postEvent(cfg, "{}"))
+
+        DebugTelemetry.httpClient = mockClientReturning(202, """{"status":"IGNORED"}""")
+        assertEquals(ManualReportResult.IgnoredByAllowlist, DebugTelemetry.postEvent(cfg, "{}"))
+
+        DebugTelemetry.httpClient = mockClientReturning(202, "")
+        assertEquals(ManualReportResult.Sent, DebugTelemetry.postEvent(cfg, "{}"))
+
+        DebugTelemetry.httpClient = mockClientReturning(200, """{"status":"ignored"}""")
+        assertEquals(ManualReportResult.IgnoredByAllowlist, DebugTelemetry.postEvent(cfg, "{}"))
+
+        DebugTelemetry.httpClient = mockClientReturning(201, """{"status":"accepted"}""")
+        assertEquals(ManualReportResult.Sent, DebugTelemetry.postEvent(cfg, "{}"))
+    }
+
+    @Test
+    fun `flushPendingCrashIfAny deletes file only on Sent or IgnoredByAllowlist`() {
+        val cfg = testConfig()
+        DebugTelemetry.config = cfg
+        DebugTelemetry.circuitBreaker = TelemetryCircuitBreaker()
+
+        val ctx = mockk<Context>(relaxed = true)
+        every { ctx.filesDir } returns tempFolder.root
+        val crashFile = File(tempFolder.root, "telemetry/pending-crash.json").apply {
+            parentFile?.mkdirs()
+            writeText("""{"event_type":"app_crash"}""", Charsets.UTF_8)
+        }
+
+        DebugTelemetry.httpClient = mockClientReturning(500, """{"error":"server"}""")
+        DebugTelemetry.flushPendingCrashIfAny(ctx)
+        assertTrue(crashFile.exists())
+
+        DebugTelemetry.httpClient = mockClientReturning(202, """{"status":"accepted"}""")
+        DebugTelemetry.flushPendingCrashIfAny(ctx)
+        assertFalse(crashFile.exists())
+
+        crashFile.writeText("""{"event_type":"app_crash"}""", Charsets.UTF_8)
+        DebugTelemetry.httpClient = mockClientReturning(202, """{"status":"ignored"}""")
+        DebugTelemetry.flushPendingCrashIfAny(ctx)
+        assertFalse(crashFile.exists())
+    }
+
+    @Test
+    fun `sendSessionStartPing sends INFO debug_session_start event and warms lastKnownUsername`() = runTest {
+        val cfg = testConfig()
+        DebugTelemetry.config = cfg
+        DebugTelemetry.circuitBreaker = TelemetryCircuitBreaker()
+        DebugTelemetry.usernameProvider = { "axel" }
+        DebugTelemetry.lastKnownUsername = null
+
+        val capturedRequests = mutableListOf<Request>()
+        val jsonMedia = "application/json; charset=utf-8".toMediaType()
+        val client = mockk<OkHttpClient>()
+        every { client.newCall(any()) } answers {
+            val req = firstArg<Request>()
+            capturedRequests.add(req)
+            val call = mockk<Call>()
+            every { call.execute() } answers {
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(202)
+                    .message("HTTP 202")
+                    .body("""{"status":"accepted"}""".toResponseBody(jsonMedia))
+                    .build()
+            }
+            call
+        }
+        DebugTelemetry.httpClient = client
+
+        DebugTelemetry.sendSessionStartPing(cfg)
+
+        assertEquals(1, capturedRequests.size)
+        val req = capturedRequests.single()
+        assertEquals("POST", req.method)
+        assertEquals("https://telemetry.jellyxtv.duckdns.org/v1/events", req.url.toString())
+
+        val buffer = Buffer()
+        req.body!!.writeTo(buffer)
+        val payload = Json.parseToJsonElement(buffer.readUtf8()).jsonObject
+
+        assertEquals("1.0", payload["schema_version"]!!.jsonPrimitive.content)
+        assertTrue(payload["event_id"]!!.jsonPrimitive.content.isNotBlank())
+        assertTrue(payload["timestamp_utc"]!!.jsonPrimitive.content.isNotBlank())
+        assertEquals("INFO", payload["severity"]!!.jsonPrimitive.content)
+        assertEquals("debug_session_start", payload["event_type"]!!.jsonPrimitive.content)
+
+        val app = payload["app"]!!.jsonObject
+        assertEquals("JellyXTV", app["name"]!!.jsonPrimitive.content)
+        assertEquals("1.0.0-debug", app["version"]!!.jsonPrimitive.content)
+        assertEquals("android-mobile", app["platform"]!!.jsonPrimitive.content)
+        assertTrue(app["debug_build"]!!.jsonPrimitive.boolean)
+        assertEquals("debug", app["channel"]!!.jsonPrimitive.content)
+
+        val device = payload["device"]!!.jsonObject
+        assertTrue(device["device_id"]!!.jsonPrimitive.content.isNotBlank())
+        assertEquals("Android", device["os"]!!.jsonPrimitive.content)
+        assertFalse(device["is_tv"]!!.jsonPrimitive.boolean)
+
+        assertEquals("axel", payload["user"]!!.jsonObject["username"]!!.jsonPrimitive.content)
+        assertNull(payload["playback"])
+        assertNull(payload["error"])
+        assertNull(payload["stacktrace"])
+
+        val logs = payload["client_logs"]!!.jsonArray
+        assertEquals(1, logs.size)
+        assertEquals(
+            "debug_session_start platform=android-mobile version=1.0.0-debug isTv=false",
+            logs[0].jsonPrimitive.content,
+        )
+        assertEquals("axel", DebugTelemetry.lastKnownUsername)
+    }
+
+    @Test
+    fun `sendSessionStartPing ignores network errors without throwing`() = runTest {
+        val cfg = testConfig()
+        DebugTelemetry.config = cfg
+        DebugTelemetry.circuitBreaker = TelemetryCircuitBreaker()
+        DebugTelemetry.usernameProvider = { "axel" }
+
+        val client = mockk<OkHttpClient>()
+        every { client.newCall(any()) } answers {
+            val call = mockk<Call>()
+            every { call.execute() } throws IOException("offline")
+            call
+        }
+        DebugTelemetry.httpClient = client
+
+        DebugTelemetry.sendSessionStartPing(cfg)
+        assertEquals("axel", DebugTelemetry.lastKnownUsername)
     }
 }
 

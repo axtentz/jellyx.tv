@@ -69,6 +69,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jellyfin.sdk.model.api.BaseItemKind
 import org.jellyfin.sdk.model.api.SendCommandType
+import org.jellyfin.sdk.model.api.SubtitlePlaybackMode
+import org.jellyfin.sdk.model.api.UserConfiguration
 import dev.jdtech.jellyfin.telemetry.DebugTelemetry
 import dev.jdtech.jellyfin.telemetry.TelemetryErrorContext
 import dev.jdtech.jellyfin.telemetry.TelemetryPlaybackContext
@@ -124,13 +126,18 @@ internal constructor(
     private var errorRecoveryJob: Job? = null
     private var neighborsLoadedForItemId: UUID? = null
     private val retriedSourceRefreshItemIds = mutableSetOf<UUID>()
+    private val reportedMpvAoFailureItemKeys = mutableSetOf<String>()
     private var liveReconnectJob: Job? = null
     private var liveReconnectAttempts: Int = 0
     private var lastLiveEpgRefreshMs: Long = 0L
     private var isApplyingRemoteSyncCommand: Boolean = false
+    private var isPlaceholderConcurrentAlert: Boolean = false
+    @Volatile private var lastStopReportedItemId: UUID? = null
+    private var serverUserConfig: UserConfiguration? = null
     private var sessionSubtitlePref: SessionTrackPreference? = null
     private var sessionAudioPref: SessionTrackPreference? = null
     private var appliedSessionTrackKey: String? = null
+    private var appliedAutoTrackKey: String? = null
 
     internal data class SessionTrackPreference(
         val disabled: Boolean = false,
@@ -229,17 +236,25 @@ internal constructor(
                     .setUsage(C.USAGE_MEDIA)
                     .build()
 
-            trackSelector.setParameters(
+            val localAudioPref =
+                appPreferences.getValue(appPreferences.preferredAudioLanguage)?.takeIf {
+                    it.isNotBlank()
+                }
+            val localSubtitlePref =
+                appPreferences.getValue(appPreferences.preferredSubtitleLanguage)?.takeIf {
+                    it.isNotBlank()
+                }
+            val paramsBuilder =
                 trackSelector
                     .buildUponParameters()
                     .setTunnelingEnabled(true)
-                    .setPreferredAudioLanguage(
-                        appPreferences.getValue(appPreferences.preferredAudioLanguage)
-                    )
-                    .setPreferredTextLanguage(
-                        appPreferences.getValue(appPreferences.preferredSubtitleLanguage)
-                    )
-            )
+            expandLanguagePreferences(localAudioPref)?.let {
+                paramsBuilder.setPreferredAudioLanguages(*it)
+            }
+            expandLanguagePreferences(localSubtitlePref)?.let {
+                paramsBuilder.setPreferredTextLanguages(*it)
+            }
+            trackSelector.setParameters(paramsBuilder)
 
             val playerBackend = appPreferences.getValue(appPreferences.playerBackend)
             player =
@@ -263,6 +278,17 @@ internal constructor(
                         sessionEventManager.handleUnauthorizedError(it)
                     }
                 }
+        }
+        viewModelScope.launch {
+            val userConfig = runCatching { repository.getUserConfiguration() }.getOrNull()
+            if (userConfig != null) {
+                serverUserConfig = userConfig
+                applyUserConfigurationToTrackSelector(userConfig)
+                if (!isUsingTestPlayer && player.currentTracks.groups.isNotEmpty()) {
+                    appliedAutoTrackKey = null
+                    applyAutoTrackPreferences(player.currentTracks)
+                }
+            }
         }
         viewModelScope.launch {
             sessionEventManager.events.collect { event -> handleSessionAlertEvent(event) }
@@ -298,7 +324,7 @@ internal constructor(
         val capabilities = capabilityInspector.inspect()
         val loadControlBuilder = androidx.media3.exoplayer.DefaultLoadControl.Builder()
         when {
-            capabilities.isLowRamDevice || (capabilities.totalRamMb in 1L..2500L) -> {
+            capabilities.isLowRamDevice || capabilities.totalRamMb <= 2500L -> {
                 loadControlBuilder
                     .setBufferDurationsMs(25_000, 50_000, 2_500, 5_000)
                     .setBackBuffer(10_000, false)
@@ -445,6 +471,7 @@ internal constructor(
                 if (nextMpv != null) {
                     player = nextMpv
                     appliedSessionTrackKey = null
+                    appliedAutoTrackKey = null
                     player.addListener(this)
                     handOffSupersededPlayer(previousPlayer, nextMpv)
                 }
@@ -457,6 +484,7 @@ internal constructor(
                 mpvDirectReason = null
                 mpvFallbackReason = null
                 appliedSessionTrackKey = null
+                appliedAutoTrackKey = null
                 player.addListener(this)
                 handOffSupersededPlayer(previousPlayer, nextExo)
             } else if (player is ExoPlayer) {
@@ -477,12 +505,17 @@ internal constructor(
                 enforceConcurrentBlock(
                     header = "Límite de pantallas alcanzado",
                     text =
-                        "Tu cuenta permite 1 pantalla simultánea. La reproducción se detuvo por exceso de pantallas.",
+                        "Tu cuenta excedió el límite de pantallas simultáneas permitidas. Se detuvo esta reproducción.",
+                    isPlaceholder = true,
                 )
             }
             is SessionAlertEvent.DisplayMessage -> {
                 if (event.isConcurrentStreamBlock) {
-                    enforceConcurrentBlock(header = event.header, text = event.text)
+                    enforceConcurrentBlock(
+                        header = event.header,
+                        text = event.text,
+                        isPlaceholder = false,
+                    )
                 } else {
                     _uiState.update { it.copy(concurrentSessionAlert = event) }
                 }
@@ -491,13 +524,39 @@ internal constructor(
                 enforceConcurrentBlock(
                     header = "Acceso restringido",
                     text = event.reason,
+                    isPlaceholder = false,
                 )
             }
         }
     }
 
-    private fun enforceConcurrentBlock(header: String, text: String) {
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun enforceConcurrentBlock(
+        header: String,
+        text: String,
+        isPlaceholder: Boolean = false,
+    ) {
         Timber.w("Enforcing concurrent/session block: header=%s", header)
+        val mediaId = runCatching { player.currentMediaItem?.mediaId }.getOrNull()
+        val itemUuid = mediaId?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+        val position =
+            runCatching { player.currentPosition }
+                .getOrNull()
+                ?.takeIf { it != C.TIME_UNSET && it >= 0L }
+                ?: lastKnownPlaybackPositionMs.takeIf { it > 0L }
+                ?: 0L
+        val duration = runCatching { player.duration }.getOrNull() ?: C.TIME_UNSET
+        val isLive = _uiState.value.isLiveTv
+        val liveStreamIds = items.mapNotNull { it.liveStreamId }.distinct()
+        val currentItem =
+            items.firstOrNull { it.itemId == itemUuid } ?: items.getOrNull(currentMediaItemIndex)
+        val mediaSourceId = currentItem?.mediaSourceId?.takeIf { it.isNotBlank() }
+        val liveStreamId = currentItem?.liveStreamId
+        val shouldSendStop = itemUuid != null && lastStopReportedItemId != itemUuid
+        if (shouldSendStop) {
+            lastStopReportedItemId = itemUuid
+        }
+
         isBlockedByConcurrentLimit = true
         playWhenReady = false
         initializeJob?.cancel()
@@ -509,16 +568,54 @@ internal constructor(
         runCatching { player.pause() }
         runCatching { player.stop() }
         runCatching { player.clearMediaItems() }
+
+        if (liveStreamIds.isNotEmpty() || shouldSendStop) {
+            GlobalScope.launch(Dispatchers.IO) {
+                try {
+                    liveStreamIds.forEach { repository.closeLiveStream(it) }
+                    if (shouldSendStop && itemUuid != null) {
+                        val pct =
+                            if (!isLive && duration != C.TIME_UNSET && duration > 0L) {
+                                ((position.toDouble() / duration.toDouble()) * 100.0)
+                                    .toInt()
+                                    .coerceIn(0, 100)
+                            } else {
+                                0
+                            }
+                        repository.postPlaybackStop(
+                            itemId = itemUuid,
+                            positionTicks = position * 10_000L,
+                            playedPercentage = pct,
+                            playSessionId = null,
+                            mediaSourceId = mediaSourceId,
+                            liveStreamId = liveStreamId,
+                        )
+                    }
+                } catch (e: Throwable) {
+                    Timber.e(e)
+                }
+            }
+        }
+
         _uiState.update { current ->
+            val shouldReplaceAlert =
+                current.concurrentSessionAlert == null ||
+                    !current.concurrentSessionAlert.isConcurrentStreamBlock ||
+                    (isPlaceholderConcurrentAlert && !isPlaceholder)
+            val nextAlert =
+                if (shouldReplaceAlert) {
+                    isPlaceholderConcurrentAlert = isPlaceholder
+                    SessionAlertEvent.DisplayMessage(
+                        header = header,
+                        text = text,
+                        isConcurrentStreamBlock = true,
+                    )
+                } else {
+                    current.concurrentSessionAlert
+                }
             current.copy(
                 isPlaybackBlockedByLimit = true,
-                concurrentSessionAlert =
-                    current.concurrentSessionAlert?.takeIf { it.isConcurrentStreamBlock }
-                        ?: SessionAlertEvent.DisplayMessage(
-                            header = header,
-                            text = text,
-                            isConcurrentStreamBlock = true,
-                        ),
+                concurrentSessionAlert = nextAlert,
             )
         }
     }
@@ -527,6 +624,7 @@ internal constructor(
         val shouldExit =
             _uiState.value.concurrentSessionAlert?.isConcurrentStreamBlock == true ||
                 isBlockedByConcurrentLimit
+        isPlaceholderConcurrentAlert = false
         _uiState.update { it.copy(concurrentSessionAlert = null) }
         if (shouldExit) {
             eventsChannel.trySend(PlayerEvents.NavigateBack)
@@ -589,7 +687,10 @@ internal constructor(
         errorRecoveryJob?.cancel()
         neighborsLoadedForItemId = null
         retriedSourceRefreshItemIds.clear()
+        reportedMpvAoFailureItemKeys.clear()
         lastKnownPlaybackPositionMs = 0L
+        lastStopReportedItemId = null
+        appliedAutoTrackKey = null
         player.removeListener(this)
         player.addListener(this)
 
@@ -810,6 +911,7 @@ internal constructor(
                 }
         player = mpvPlayer
         appliedSessionTrackKey = null
+        appliedAutoTrackKey = null
         neighborsLoadedForItemId = null
         player.addListener(this)
         handOffSupersededPlayer(oldPlayer, mpvPlayer)
@@ -890,24 +992,47 @@ internal constructor(
     private fun releasePlayer() {
         val mediaId = player.currentMediaItem?.mediaId
         val itemUuid = mediaId?.let { runCatching { UUID.fromString(it) }.getOrNull() }
-        val position = player.currentPosition.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
+        val position =
+            player.currentPosition.takeIf { it != C.TIME_UNSET && it >= 0L }
+                ?: lastKnownPlaybackPositionMs.takeIf { it > 0L }
+                ?: 0L
         val duration = player.duration
         val liveStreamIds = items.mapNotNull { it.liveStreamId }.distinct()
         val isLive = _uiState.value.isLiveTv
-        GlobalScope.launch(Dispatchers.IO) {
-            try {
-                liveStreamIds.forEach { repository.closeLiveStream(it) }
-                if (!isLive && itemUuid != null && duration != C.TIME_UNSET && duration > 0L) {
-                    Timber.d("Sending playback stop")
-                    val pct = ((position.toDouble() / duration.toDouble()) * 100.0).toInt().coerceIn(0, 100)
-                    repository.postPlaybackStop(
-                        itemUuid,
-                        position.times(10000),
-                        pct,
-                    )
+        val currentItem =
+            items.firstOrNull { it.itemId == itemUuid } ?: items.getOrNull(currentMediaItemIndex)
+        val mediaSourceId = currentItem?.mediaSourceId?.takeIf { it.isNotBlank() }
+        val liveStreamId = currentItem?.liveStreamId
+        val shouldSendStop = itemUuid != null && lastStopReportedItemId != itemUuid
+        if (shouldSendStop) {
+            lastStopReportedItemId = itemUuid
+        }
+        if (liveStreamIds.isNotEmpty() || shouldSendStop) {
+            GlobalScope.launch(Dispatchers.IO) {
+                try {
+                    liveStreamIds.forEach { repository.closeLiveStream(it) }
+                    if (shouldSendStop && itemUuid != null) {
+                        Timber.d("Sending playback stop")
+                        val pct =
+                            if (!isLive && duration != C.TIME_UNSET && duration > 0L) {
+                                ((position.toDouble() / duration.toDouble()) * 100.0)
+                                    .toInt()
+                                    .coerceIn(0, 100)
+                            } else {
+                                0
+                            }
+                        repository.postPlaybackStop(
+                            itemId = itemUuid,
+                            positionTicks = position.times(10000),
+                            playedPercentage = pct,
+                            playSessionId = null,
+                            mediaSourceId = mediaSourceId,
+                            liveStreamId = liveStreamId,
+                        )
+                    }
+                } catch (e: Throwable) {
+                    Timber.e(e)
                 }
-            } catch (e: Throwable) {
-                Timber.e(e)
             }
         }
 
@@ -988,11 +1113,19 @@ internal constructor(
                     player.currentMediaItem!!.mediaId.isNotEmpty()
             ) {
                 val itemId = UUID.fromString(player.currentMediaItem!!.mediaId)
+                val currentItem =
+                    items.firstOrNull { it.itemId == itemId }
+                        ?: items.getOrNull(currentMediaItemIndex)
+                val safePos =
+                    player.currentPosition.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
                 try {
                     repository.postPlaybackProgress(
-                        itemId,
-                        player.currentPosition.times(10000),
-                        !player.isPlaying,
+                        itemId = itemId,
+                        positionTicks = safePos.times(10000),
+                        isPaused = !player.isPlaying,
+                        playSessionId = null,
+                        mediaSourceId = currentItem?.mediaSourceId?.takeIf { it.isNotBlank() },
+                        liveStreamId = currentItem?.liveStreamId,
                     )
                 } catch (e: Exception) {
                     Timber.e(e)
@@ -1056,7 +1189,10 @@ internal constructor(
         Timber.d("Playing MediaItem: ${mediaItem?.mediaId}")
         currentMediaItemSegments = emptyList()
         appliedSessionTrackKey = null
+        appliedAutoTrackKey = null
+        lastStopReportedItemId = null
         neighborsLoadedForItemId = null
+        clearStaleTrackOverrides()
         savedStateHandle["mediaItemIndex"] = player.currentMediaItemIndex
         transitionJob?.cancel()
         adjacentEpisodesJob?.cancel()
@@ -1177,7 +1313,16 @@ internal constructor(
                         }
                     }
 
-                    launch { runCatching { repository.postPlaybackStart(item.itemId) } }
+                    launch {
+                        runCatching {
+                            repository.postPlaybackStart(
+                                itemId = item.itemId,
+                                playSessionId = null,
+                                mediaSourceId = item.mediaSourceId.takeIf { it.isNotBlank() },
+                                liveStreamId = item.liveStreamId,
+                            )
+                        }
+                    }
 
                     if (!item.isLiveTv && (segmentsSkipButton || segmentsAutoSkip)) {
                         getSegments(item.itemId, isLocalPlayback = isLocalPlayback)
@@ -1265,16 +1410,35 @@ internal constructor(
         ) {
             viewModelScope.launch {
                 val mediaId = player.currentMediaItem?.mediaId
-                val position = player.currentPosition
+                val itemUuid = mediaId?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+                val position =
+                    player.currentPosition.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
                 val duration = player.duration
-                try {
-                    repository.postPlaybackStop(
-                        UUID.fromString(mediaId),
-                        position.times(10000),
-                        position.div(duration.toFloat()).times(100).toInt(),
-                    )
-                } catch (e: Exception) {
-                    Timber.e(e)
+                if (itemUuid != null && lastStopReportedItemId != itemUuid) {
+                    lastStopReportedItemId = itemUuid
+                    val currentItem =
+                        items.firstOrNull { it.itemId == itemUuid }
+                            ?: items.getOrNull(currentMediaItemIndex)
+                    val pct =
+                        if (duration != C.TIME_UNSET && duration > 0L) {
+                            ((position.toDouble() / duration.toDouble()) * 100.0)
+                                .toInt()
+                                .coerceIn(0, 100)
+                        } else {
+                            100
+                        }
+                    try {
+                        repository.postPlaybackStop(
+                            itemId = itemUuid,
+                            positionTicks = position.times(10000),
+                            playedPercentage = pct,
+                            playSessionId = null,
+                            mediaSourceId = currentItem?.mediaSourceId?.takeIf { it.isNotBlank() },
+                            liveStreamId = currentItem?.liveStreamId,
+                        )
+                    } catch (e: Exception) {
+                        Timber.e(e)
+                    }
                 }
                 player.seekToNextMediaItem()
                 player.play()
@@ -1282,6 +1446,7 @@ internal constructor(
         }
     }
 
+    @OptIn(DelicateCoroutinesApi::class)
     override fun onPlaybackStateChanged(state: Int) {
         var stateString = "UNKNOWN_STATE             -"
         when (state) {
@@ -1309,6 +1474,7 @@ internal constructor(
                         player.duration,
                     )
                 }
+                reportMpvAudioInitFailureIfNeeded()
                 loadAdjacentEpisodesIfNeeded()
             }
             ExoPlayer.STATE_ENDED -> {
@@ -1323,14 +1489,80 @@ internal constructor(
                         Timber.w("Live TV stream reported STATE_ENDED after reconnect limit")
                         _uiState.update { it.copy(isReconnectingLive = false) }
                     }
-                } else if (_uiState.value.similarItems.isNotEmpty()) {
-                    _uiState.update { it.copy(playbackEnded = true) }
                 } else {
-                    eventsChannel.trySend(PlayerEvents.NavigateBack)
+                    val mediaId = player.currentMediaItem?.mediaId
+                    val itemUuid =
+                        mediaId?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+                            ?: _uiState.value.currentItemId
+                    if (itemUuid != null && lastStopReportedItemId != itemUuid) {
+                        lastStopReportedItemId = itemUuid
+                        val durationMs =
+                            player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+                                ?: player.currentPosition.takeIf { it != C.TIME_UNSET && it >= 0L }
+                                ?: lastKnownPlaybackPositionMs.takeIf { it > 0L }
+                                ?: 0L
+                        val durationTicks = durationMs * 10_000L
+                        val currentItem =
+                            items.firstOrNull { it.itemId == itemUuid }
+                                ?: items.getOrNull(currentMediaItemIndex)
+                        val mediaSourceId = currentItem?.mediaSourceId?.takeIf { it.isNotBlank() }
+                        val liveStreamId = currentItem?.liveStreamId
+                        GlobalScope.launch(Dispatchers.IO) {
+                            runCatching {
+                                repository.postPlaybackStop(
+                                    itemId = itemUuid,
+                                    positionTicks = durationTicks,
+                                    playedPercentage = 100,
+                                    playSessionId = null,
+                                    mediaSourceId = mediaSourceId,
+                                    liveStreamId = liveStreamId,
+                                )
+                            }.onFailure { Timber.e(it, "Failed to report playback stop on STATE_ENDED") }
+                        }
+                    }
+                    if (_uiState.value.similarItems.isNotEmpty()) {
+                        _uiState.update { it.copy(playbackEnded = true) }
+                    } else {
+                        eventsChannel.trySend(PlayerEvents.NavigateBack)
+                    }
                 }
             }
         }
         Timber.d("Changed player state to $stateString")
+    }
+
+    private fun reportMpvAudioInitFailureIfNeeded() {
+        if (isUsingTestPlayer) return
+        val mpvPlayer = player as? MPVPlayer ?: return
+        val hasAudioTrack =
+            player.currentTracks.groups.any { it.type == C.TRACK_TYPE_AUDIO }
+        val itemKey =
+            player.currentMediaItem?.mediaId
+                ?: _uiState.value.currentItemId?.toString()
+                ?: "unknown"
+        if (
+            hasAudioTrack &&
+                mpvPlayer.getPlaybackStats()?.audioOutput.isNullOrBlank() &&
+                reportedMpvAoFailureItemKeys.add(itemKey)
+        ) {
+            Timber.w(
+                "MPV audio output failed to initialize (current-ao=null) despite audio tracks present"
+            )
+            val currentItem =
+                items.firstOrNull { it.itemId.toString() == itemKey }
+                    ?: items.getOrNull(currentMediaItemIndex)
+            DebugTelemetry.reportPlaybackError(
+                playback = buildTelemetryPlaybackContext(currentItem),
+                error =
+                    TelemetryErrorContext(
+                        code = "MPV_AO_INIT_FAILED",
+                        message =
+                            "MPV audio output failed to initialize (current-ao=null) despite audio tracks present",
+                        domain = "libmpv",
+                        isFatal = false,
+                    ),
+            )
+        }
     }
 
     internal fun resolveResumePositionMs(currentPlayer: Player, targetItem: PlayerItem?): Long {
@@ -1692,11 +1924,359 @@ internal constructor(
         if (tracks.groups.isEmpty()) return
         val mediaId = player.currentMediaItem?.mediaId ?: return
         val sessionKey = "${System.identityHashCode(player)}:$mediaId"
-        if (appliedSessionTrackKey == sessionKey) return
-        appliedSessionTrackKey = sessionKey
+        if (appliedSessionTrackKey != sessionKey) {
+            appliedSessionTrackKey = sessionKey
+            sessionAudioPref?.let { applySessionTrackPreference(tracks, C.TRACK_TYPE_AUDIO, it) }
+            sessionSubtitlePref?.let { applySessionTrackPreference(tracks, C.TRACK_TYPE_TEXT, it) }
+        }
+        if (appliedAutoTrackKey != sessionKey) {
+            appliedAutoTrackKey = sessionKey
+            applyAutoTrackPreferences(tracks)
+        }
+    }
 
-        sessionAudioPref?.let { applySessionTrackPreference(tracks, C.TRACK_TYPE_AUDIO, it) }
-        sessionSubtitlePref?.let { applySessionTrackPreference(tracks, C.TRACK_TYPE_TEXT, it) }
+    private fun expandLanguagePreferences(lang: String?): Array<String>? {
+        val clean = lang?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val normalized = clean.lowercase()
+        return when {
+            normalized in setOf("spa", "es-419", "es", "lat") ->
+                arrayOf("es-419", "spa", "es", "lat")
+            normalized.startsWith("es-") ->
+                arrayOf(normalized, "es-419", "spa", "es", "lat")
+            else -> arrayOf(clean)
+        }
+    }
+
+    private fun applyUserConfigurationToTrackSelector(userConfig: UserConfiguration) {
+        if (isUsingTestPlayer) return
+        val localAudioPref =
+            appPreferences.getValue(appPreferences.preferredAudioLanguage)?.takeIf { it.isNotBlank() }
+        val localSubtitlePref =
+            appPreferences.getValue(appPreferences.preferredSubtitleLanguage)?.takeIf {
+                it.isNotBlank()
+            }
+        val effectiveAudio =
+            localAudioPref ?: userConfig.audioLanguagePreference?.takeIf { it.isNotBlank() }
+        val effectiveSub =
+            localSubtitlePref ?: userConfig.subtitleLanguagePreference?.takeIf { it.isNotBlank() }
+
+        val selectorBuilder = trackSelector.buildUponParameters()
+        if (localAudioPref == null) {
+            expandLanguagePreferences(effectiveAudio)?.let {
+                selectorBuilder.setPreferredAudioLanguages(*it)
+            }
+        }
+        if (localSubtitlePref == null) {
+            if (userConfig.subtitleMode == SubtitlePlaybackMode.NONE) {
+                selectorBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            } else {
+                expandLanguagePreferences(effectiveSub)?.let {
+                    selectorBuilder.setPreferredTextLanguages(*it)
+                }
+            }
+        }
+        trackSelector.setParameters(selectorBuilder)
+
+        val playerBuilder = player.trackSelectionParameters.buildUpon()
+        var playerChanged = false
+        if (sessionAudioPref == null && localAudioPref == null) {
+            expandLanguagePreferences(effectiveAudio)?.let {
+                playerBuilder.setPreferredAudioLanguages(*it)
+                playerChanged = true
+            }
+        }
+        if (sessionSubtitlePref == null && localSubtitlePref == null) {
+            if (userConfig.subtitleMode == SubtitlePlaybackMode.NONE) {
+                playerBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                playerChanged = true
+            } else {
+                expandLanguagePreferences(effectiveSub)?.let {
+                    playerBuilder.setPreferredTextLanguages(*it)
+                    playerChanged = true
+                }
+            }
+        }
+        if (playerChanged) {
+            player.trackSelectionParameters = playerBuilder.build()
+        }
+    }
+
+    private fun applyAutoTrackPreferences(tracks: Tracks) {
+        val localAudioPref =
+            appPreferences.getValue(appPreferences.preferredAudioLanguage)?.takeIf { it.isNotBlank() }
+        val localSubtitlePref =
+            appPreferences.getValue(appPreferences.preferredSubtitleLanguage)?.takeIf {
+                it.isNotBlank()
+            }
+        val userConfig = serverUserConfig
+        val targetAudioLang =
+            localAudioPref ?: userConfig?.audioLanguagePreference?.takeIf { it.isNotBlank() }
+        val targetSubLang =
+            localSubtitlePref ?: userConfig?.subtitleLanguagePreference?.takeIf { it.isNotBlank() }
+        val subtitleMode =
+            if (localSubtitlePref != null) null else userConfig?.subtitleMode
+
+        val audioGroups =
+            tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO && it.isSupported }
+        var effectiveSelectedAudioGroup = audioGroups.firstOrNull { it.isSelected }
+
+        if (sessionAudioPref == null && audioGroups.isNotEmpty()) {
+            val chosenAudio =
+                selectPreferredTrackGroup(
+                    groups = audioGroups,
+                    preferredLang = targetAudioLang,
+                    preferLatinoWhenSpanish = true,
+                    preferNonForced = false,
+                )
+            if (chosenAudio != null) {
+                effectiveSelectedAudioGroup = chosenAudio
+                if (!chosenAudio.isSelected) {
+                    applyTrackOverride(
+                        trackType = C.TRACK_TYPE_AUDIO,
+                        mediaTrackGroup = chosenAudio.mediaTrackGroup,
+                        language = chosenAudio.mediaTrackGroup.getFormat(0).language,
+                    )
+                }
+            } else {
+                player.trackSelectionParameters =
+                    player.trackSelectionParameters
+                        .buildUpon()
+                        .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .build()
+                if (
+                    effectiveSelectedAudioGroup != null &&
+                        isSpanishFormat(effectiveSelectedAudioGroup.mediaTrackGroup.getFormat(0))
+                ) {
+                    val bestSpaAudio =
+                        audioGroups
+                            .filter { isSpanishFormat(it.mediaTrackGroup.getFormat(0)) }
+                            .maxByOrNull {
+                                scoreSpanishTrack(
+                                    it.mediaTrackGroup.getFormat(0),
+                                    preferNonForced = false,
+                                )
+                            }
+                    if (bestSpaAudio != null && !bestSpaAudio.isSelected) {
+                        effectiveSelectedAudioGroup = bestSpaAudio
+                        applyTrackOverride(
+                            trackType = C.TRACK_TYPE_AUDIO,
+                            mediaTrackGroup = bestSpaAudio.mediaTrackGroup,
+                            language = bestSpaAudio.mediaTrackGroup.getFormat(0).language,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (sessionSubtitlePref != null) return
+        val subtitleGroups =
+            tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT && it.isSupported }
+        val isAudioSpanish =
+            effectiveSelectedAudioGroup?.let {
+                isSpanishFormat(it.mediaTrackGroup.getFormat(0))
+            } == true
+
+        when (subtitleMode) {
+            SubtitlePlaybackMode.NONE -> {
+                applyTrackDisable(C.TRACK_TYPE_TEXT)
+            }
+            SubtitlePlaybackMode.ONLY_FORCED -> {
+                val forcedGroup =
+                    subtitleGroups
+                        .filter { group ->
+                            val fmt = group.mediaTrackGroup.getFormat(0)
+                            val isForced = (fmt.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
+                                fmt.label?.contains("forced", ignoreCase = true) == true ||
+                                fmt.label?.contains("forz", ignoreCase = true) == true
+                            isForced &&
+                                (targetSubLang == null || matchesLanguage(fmt, targetSubLang))
+                        }
+                        .maxByOrNull {
+                            val fmt = it.mediaTrackGroup.getFormat(0)
+                            if (isSpanishFormat(fmt)) {
+                                scoreSpanishTrack(fmt, preferNonForced = false)
+                            } else {
+                                0
+                            }
+                        }
+                if (forcedGroup != null) {
+                    if (!forcedGroup.isSelected) {
+                        applyTrackOverride(
+                            C.TRACK_TYPE_TEXT,
+                            forcedGroup.mediaTrackGroup,
+                            forcedGroup.mediaTrackGroup.getFormat(0).language,
+                        )
+                    }
+                } else {
+                    applyTrackDisable(C.TRACK_TYPE_TEXT)
+                }
+            }
+            SubtitlePlaybackMode.SMART -> {
+                if (isAudioSpanish) {
+                    applyTrackDisable(C.TRACK_TYPE_TEXT)
+                } else {
+                    val smartLang = targetSubLang ?: "spa"
+                    val chosenSub =
+                        selectPreferredTrackGroup(
+                            groups = subtitleGroups,
+                            preferredLang = smartLang,
+                            preferLatinoWhenSpanish = true,
+                            preferNonForced = true,
+                        )
+                            ?: if (isSpanishLanguageCode(smartLang)) {
+                                null
+                            } else {
+                                selectPreferredTrackGroup(
+                                    groups = subtitleGroups,
+                                    preferredLang = "spa",
+                                    preferLatinoWhenSpanish = true,
+                                    preferNonForced = true,
+                                )
+                            }
+                    if (chosenSub != null && !chosenSub.isSelected) {
+                        applyTrackOverride(
+                            C.TRACK_TYPE_TEXT,
+                            chosenSub.mediaTrackGroup,
+                            chosenSub.mediaTrackGroup.getFormat(0).language,
+                        )
+                    }
+                }
+            }
+            SubtitlePlaybackMode.ALWAYS,
+            SubtitlePlaybackMode.DEFAULT,
+            null -> {
+                if (targetSubLang != null) {
+                    val chosenSub =
+                        selectPreferredTrackGroup(
+                            groups = subtitleGroups,
+                            preferredLang = targetSubLang,
+                            preferLatinoWhenSpanish = true,
+                            preferNonForced = true,
+                        )
+                    if (chosenSub != null && !chosenSub.isSelected) {
+                        applyTrackOverride(
+                            C.TRACK_TYPE_TEXT,
+                            chosenSub.mediaTrackGroup,
+                            chosenSub.mediaTrackGroup.getFormat(0).language,
+                        )
+                    }
+                } else {
+                    val selectedSub = subtitleGroups.firstOrNull { it.isSelected }
+                    if (selectedSub != null && isSpanishFormat(selectedSub.mediaTrackGroup.getFormat(0))) {
+                        val bestSpaSub =
+                            subtitleGroups
+                                .filter { isSpanishFormat(it.mediaTrackGroup.getFormat(0)) }
+                                .maxByOrNull {
+                                    scoreSpanishTrack(
+                                        it.mediaTrackGroup.getFormat(0),
+                                        preferNonForced = true,
+                                    )
+                                }
+                        if (bestSpaSub != null && !bestSpaSub.isSelected) {
+                            applyTrackOverride(
+                                C.TRACK_TYPE_TEXT,
+                                bestSpaSub.mediaTrackGroup,
+                                bestSpaSub.mediaTrackGroup.getFormat(0).language,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun selectPreferredTrackGroup(
+        groups: List<Tracks.Group>,
+        preferredLang: String?,
+        preferLatinoWhenSpanish: Boolean,
+        preferNonForced: Boolean,
+    ): Tracks.Group? {
+        if (groups.isEmpty() || preferredLang.isNullOrBlank()) return null
+        if (isSpanishLanguageCode(preferredLang)) {
+            val spanishGroups = groups.filter { isSpanishFormat(it.mediaTrackGroup.getFormat(0)) }
+            if (spanishGroups.isEmpty()) return null
+            return if (preferLatinoWhenSpanish) {
+                spanishGroups.maxByOrNull {
+                    scoreSpanishTrack(it.mediaTrackGroup.getFormat(0), preferNonForced)
+                }
+            } else {
+                spanishGroups.firstOrNull()
+            }
+        }
+        val matching = groups.filter { matchesLanguage(it.mediaTrackGroup.getFormat(0), preferredLang) }
+        return matching.firstOrNull { it.isSelected } ?: matching.firstOrNull()
+    }
+
+    private fun isSpanishLanguageCode(lang: String?): Boolean {
+        val norm = lang?.trim()?.lowercase() ?: return false
+        return norm == "spa" || norm == "es" || norm == "lat" || norm.startsWith("es-")
+    }
+
+    private fun isSpanishFormat(format: androidx.media3.common.Format): Boolean {
+        if (isSpanishLanguageCode(format.language)) return true
+        val label = format.label?.lowercase().orEmpty()
+        return label.contains("español") ||
+            label.contains("espanol") ||
+            label.contains("spanish") ||
+            label.contains("latino") ||
+            label.contains("castellano")
+    }
+
+    private fun matchesLanguage(format: androidx.media3.common.Format, targetLang: String): Boolean {
+        val target = targetLang.trim().lowercase()
+        if (isSpanishLanguageCode(target)) return isSpanishFormat(format)
+        val fmtLang = format.language?.trim()?.lowercase().orEmpty()
+        return fmtLang == target || fmtLang.startsWith("$target-") || target.startsWith("$fmtLang-")
+    }
+
+    private fun scoreSpanishTrack(
+        format: androidx.media3.common.Format,
+        preferNonForced: Boolean,
+    ): Int {
+        val lang = format.language?.trim()?.lowercase().orEmpty()
+        val label = format.label?.lowercase().orEmpty()
+        var score = 0
+
+        val isLatino =
+            lang in setOf("es-419", "es-mx", "es-ar", "es-co", "es-cl", "es-pe", "es-ve", "es-us", "lat") ||
+                label.contains("latino") ||
+                label.contains("latam") ||
+                label.contains("latin") ||
+                label.contains("419") ||
+                label.contains("méxico") ||
+                label.contains("mexico") ||
+                label.contains("américa") ||
+                label.contains("america") ||
+                label.contains("neutral") ||
+                label.contains("hispano")
+
+        val isCastellano =
+            lang in setOf("es-es", "spa-es") ||
+                label.contains("castellano") ||
+                label.contains("españa") ||
+                label.contains("espana") ||
+                label.contains("spain") ||
+                label.contains("iberian") ||
+                label.contains("european")
+
+        score +=
+            when {
+                isLatino && !isCastellano -> 100
+                !isCastellano -> 50
+                else -> -100
+            }
+
+        if (preferNonForced) {
+            val isForced =
+                (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
+                    label.contains("forced") ||
+                    label.contains("forz")
+            if (!isForced) {
+                score += 10
+            }
+        }
+        return score
     }
 
     fun switchToTrack(trackType: @C.TrackType Int, index: Int) {
@@ -1752,6 +2332,16 @@ internal constructor(
                 language = targetGroup.mediaTrackGroup.getFormat(0).language,
             )
         }
+    }
+
+    private fun clearStaleTrackOverrides() {
+        player.trackSelectionParameters =
+            player.trackSelectionParameters
+                .buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .build()
     }
 
     private fun applyTrackDisable(trackType: @C.TrackType Int) {
@@ -2052,6 +2642,7 @@ internal constructor(
         playbackPosition = 0L
         currentMediaItemIndex = 0
         savedStateHandle["position"] = 0L
+        clearStaleTrackOverrides()
         initializePlayer(
             itemId = episodeId,
             itemKind = BaseItemKind.EPISODE.serialName,

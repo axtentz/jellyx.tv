@@ -44,6 +44,7 @@ import dev.jdtech.jellyfin.film.R as FilmR
 import dev.jdtech.jellyfin.film.presentation.home.HomeAction
 import dev.jdtech.jellyfin.film.presentation.home.HomeState
 import dev.jdtech.jellyfin.film.presentation.home.HomeViewModel
+import dev.jdtech.jellyfin.models.JellyxBoxSet
 import dev.jdtech.jellyfin.models.JellyxChannel
 import dev.jdtech.jellyfin.models.JellyxEpisode
 import dev.jdtech.jellyfin.models.JellyxMovie
@@ -62,6 +63,7 @@ fun HomeScreen(
     navigateToMovie: (itemId: UUID) -> Unit,
     navigateToShow: (itemId: UUID) -> Unit,
     navigateToPlayer: (itemId: UUID, itemKind: BaseItemKind) -> Unit,
+    navigateToCollection: (itemId: UUID, itemName: String) -> Unit = { _, _ -> },
     viewModel: HomeViewModel = hiltViewModel(),
     isLoading: (Boolean) -> Unit,
 ) {
@@ -104,6 +106,7 @@ fun HomeScreen(
                     when (action.item) {
                         is JellyxMovie -> navigateToMovie(action.item.id)
                         is JellyxShow -> navigateToShow(action.item.id)
+                        is JellyxBoxSet -> navigateToCollection(action.item.id, action.item.name)
                         is JellyxEpisode -> {
                             navigateToPlayer(action.item.id, BaseItemKind.EPISODE)
                         }

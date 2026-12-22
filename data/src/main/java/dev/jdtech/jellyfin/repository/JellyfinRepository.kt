@@ -129,9 +129,34 @@ interface JellyfinRepository {
 
     suspend fun postPlaybackStart(itemId: UUID)
 
+    suspend fun postPlaybackStart(
+        itemId: UUID,
+        playSessionId: String?,
+        mediaSourceId: String? = null,
+        liveStreamId: String? = null,
+    ) = postPlaybackStart(itemId)
+
     suspend fun postPlaybackStop(itemId: UUID, positionTicks: Long, playedPercentage: Int)
 
+    suspend fun postPlaybackStop(
+        itemId: UUID,
+        positionTicks: Long,
+        playedPercentage: Int,
+        playSessionId: String?,
+        mediaSourceId: String? = null,
+        liveStreamId: String? = null,
+    ) = postPlaybackStop(itemId, positionTicks, playedPercentage)
+
     suspend fun postPlaybackProgress(itemId: UUID, positionTicks: Long, isPaused: Boolean)
+
+    suspend fun postPlaybackProgress(
+        itemId: UUID,
+        positionTicks: Long,
+        isPaused: Boolean,
+        playSessionId: String?,
+        mediaSourceId: String? = null,
+        liveStreamId: String? = null,
+    ) = postPlaybackProgress(itemId, positionTicks, isPaused)
 
     suspend fun markAsFavorite(itemId: UUID)
 

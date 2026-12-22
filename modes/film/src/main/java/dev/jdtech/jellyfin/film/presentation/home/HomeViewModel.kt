@@ -25,10 +25,15 @@ import dev.jdtech.jellyfin.utils.NetworkConnectivityMonitor
 import dev.jdtech.jellyfin.utils.toView
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
@@ -95,26 +100,30 @@ constructor(
                 return@launch
             }
 
-            var anyOnlineNetworkAttemptSucceeded = false
-            var lastError: Exception? = null
+            val anyOnlineNetworkAttemptSucceeded = AtomicBoolean(false)
+            val lastError = AtomicReference<Exception?>(null)
 
             suspend fun runOnlineSection(block: suspend () -> Boolean) {
                 try {
-                    if (block()) anyOnlineNetworkAttemptSucceeded = true
+                    if (block()) anyOnlineNetworkAttemptSucceeded.set(true)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    lastError = e
+                    lastError.compareAndSet(null, e)
                 }
             }
 
-            runOnlineSection { loadSuggestions() }
-            runOnlineSection { loadResumeItems() }
-            runOnlineSection { loadFavoriteItems() }
-            runOnlineSection { loadNextUpItems() }
-            runOnlineSection { loadViews() }
+            coroutineScope {
+                listOf(
+                    async { runOnlineSection { loadSuggestions() } },
+                    async { runOnlineSection { loadResumeItems() } },
+                    async { runOnlineSection { loadFavoriteItems() } },
+                    async { runOnlineSection { loadNextUpItems() } },
+                    async { runOnlineSection { loadViews() } },
+                ).awaitAll()
+            }
 
-            if (!anyOnlineNetworkAttemptSucceeded && lastError != null) {
+            if (!anyOnlineNetworkAttemptSucceeded.get() && lastError.get() != null) {
                 loadOfflineHomeData()
             } else {
                 _state.update { it.copy(isOfflineDisplay = false) }
@@ -224,23 +233,30 @@ constructor(
             return false
         }
 
+        val filteredViews =
+            repository.getUserViews().filter { view ->
+                CollectionType.fromString(view.collectionType?.serialName) in
+                    CollectionType.supported
+            }
+
         val items =
-            repository
-                .getUserViews()
-                .filter { view ->
-                    CollectionType.fromString(view.collectionType?.serialName) in
-                        CollectionType.supported
-                }
-                .map { view ->
-                    val collectionType = CollectionType.fromString(view.collectionType?.serialName)
-                    val latest =
-                        if (collectionType == CollectionType.LiveTv) {
-                            repository.getLiveTvChannelsPreview(limit = 16)
-                        } else {
-                            repository.getLatestReleases(view.id, collectionType)
+            coroutineScope {
+                filteredViews
+                    .map { view ->
+                        async {
+                            val collectionType =
+                                CollectionType.fromString(view.collectionType?.serialName)
+                            val latest =
+                                if (collectionType == CollectionType.LiveTv) {
+                                    repository.getLiveTvChannelsPreview(limit = 16)
+                                } else {
+                                    repository.getLatestReleases(view.id, collectionType)
+                                }
+                            view to latest
                         }
-                    view to latest
-                }
+                    }
+                    .awaitAll()
+            }
                 .filter { (_, latest) -> latest.isNotEmpty() }
                 .map { (view, latest) -> view.toView(latest) }
                 .map { HomeItem.ViewItem(it) }

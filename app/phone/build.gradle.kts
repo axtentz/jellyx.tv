@@ -62,6 +62,11 @@ android {
                 .orEmpty()
                 .replace("\\", "\\\\")
                 .replace("\"", "\\\"")
+        if (telemetryKeyId.isBlank() || telemetrySecret.isBlank()) {
+            logger.warn(
+                "JELLYXTV_DEBUG_KEY_ID or JELLYXTV_DEBUG_SECRET is blank; debug telemetry will be inactive."
+            )
+        }
 
         named("debug") {
             applicationIdSuffix = ".debug"

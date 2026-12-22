@@ -1,6 +1,7 @@
 package dev.jdtech.jellyfin
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
 import androidx.work.WorkManager
@@ -21,6 +22,7 @@ import dev.jdtech.jellyfin.logging.JellyxDiagnosticLogger
 import dev.jdtech.jellyfin.settings.domain.AppPreferences
 import dev.jdtech.jellyfin.telemetry.DebugTelemetry
 import dev.jdtech.jellyfin.telemetry.DebugTelemetryConfig
+import dev.jdtech.jellyfin.work.SyncWorker
 import dev.jdtech.jellyfin.work.UpdateCheckWorker
 import javax.inject.Inject
 import kotlin.time.ExperimentalTime
@@ -63,7 +65,9 @@ class BaseApplication : Application(), Configuration.Provider, SingletonImageLoa
             )
         }
         runCatching {
-            UpdateCheckWorker.schedulePeriodicCheck(WorkManager.getInstance(applicationContext))
+            val workManager = WorkManager.getInstance(applicationContext)
+            SyncWorker.enqueue(workManager)
+            UpdateCheckWorker.schedulePeriodicCheck(workManager)
         }
     }
 
@@ -102,7 +106,7 @@ class BaseApplication : Application(), Configuration.Provider, SingletonImageLoa
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_COMPLETE) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             runCatching { SingletonImageLoader.get(this).memoryCache?.clear() }
         }
     }

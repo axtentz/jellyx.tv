@@ -49,25 +49,29 @@ fun BaseItemDto.toJellyxImages(jellyfinRepository: JellyfinRepository): JellyxIm
         }
     val showPrimary =
         seriesId?.let { sId ->
-            buildScaledImageUri(
-                baseUrl = baseUrl,
-                encodedPath = "items/$sId/Images/${ImageType.PRIMARY}",
-                tag = seriesPrimaryImageTag,
-                maxWidth = PRIMARY_MAX_WIDTH,
-                quality = PRIMARY_QUALITY,
-            )
+            seriesPrimaryImageTag?.let { tag ->
+                buildScaledImageUri(
+                    baseUrl = baseUrl,
+                    encodedPath = "items/$sId/Images/${ImageType.PRIMARY}",
+                    tag = tag,
+                    maxWidth = PRIMARY_MAX_WIDTH,
+                    quality = PRIMARY_QUALITY,
+                )
+            }
         }
     val backdropOwnerId = parentBackdropItemId ?: seriesId
     val parentBackdropTag = parentBackdropImageTags?.firstOrNull()
     val showBackdrop =
         backdropOwnerId?.let { ownerId ->
-            buildScaledImageUri(
-                baseUrl = baseUrl,
-                encodedPath = "items/$ownerId/Images/${ImageType.BACKDROP}/0",
-                tag = parentBackdropTag,
-                maxWidth = BACKDROP_MAX_WIDTH,
-                quality = BACKDROP_QUALITY,
-            )
+            parentBackdropTag?.let { tag ->
+                buildScaledImageUri(
+                    baseUrl = baseUrl,
+                    encodedPath = "items/$ownerId/Images/${ImageType.BACKDROP}/0",
+                    tag = tag,
+                    maxWidth = BACKDROP_MAX_WIDTH,
+                    quality = BACKDROP_QUALITY,
+                )
+            }
         }
     val showLogo =
         (parentLogoItemId ?: seriesId)?.let { ownerId ->

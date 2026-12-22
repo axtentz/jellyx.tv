@@ -187,7 +187,7 @@ class JellyfinRepositoryImpl(
     override suspend fun getLibraries(): List<JellyxCollection> =
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext emptyList()
-            jellyfinApi.libraryApi.getItems(userId).content.items.mapNotNull {
+            jellyfinApi.userViewApi.getUserViews(userId).content.items.mapNotNull {
                 it.toJellyxCollection(this@JellyfinRepositoryImpl)
             }
         }
@@ -237,7 +237,7 @@ class JellyfinRepositoryImpl(
         sortOrder: SortOrder,
     ): Flow<PagingData<JellyxItem>> {
         return Pager(
-                config = PagingConfig(pageSize = 10, enablePlaceholders = false),
+                config = PagingConfig(pageSize = 40, initialLoadSize = 40, enablePlaceholders = false),
                 pagingSourceFactory = {
                     ItemsPagingSource(this, parentId, includeTypes, recursive, sortBy, sortOrder)
                 },
@@ -1216,6 +1216,20 @@ class JellyfinRepositoryImpl(
     }
 
     override suspend fun postPlaybackStart(itemId: UUID) {
+        postPlaybackStart(
+            itemId = itemId,
+            playSessionId = null,
+            mediaSourceId = null,
+            liveStreamId = null,
+        )
+    }
+
+    override suspend fun postPlaybackStart(
+        itemId: UUID,
+        playSessionId: String?,
+        mediaSourceId: String?,
+        liveStreamId: String?,
+    ) {
         Timber.d("Sending start $itemId")
         withContext(Dispatchers.IO) {
             runCatching {
@@ -1228,6 +1242,9 @@ class JellyfinRepositoryImpl(
                         playMethod = PlayMethod.DIRECT_PLAY,
                         repeatMode = RepeatMode.REPEAT_NONE,
                         playbackOrder = PlaybackOrder.DEFAULT,
+                        playSessionId = playSessionId,
+                        mediaSourceId = mediaSourceId,
+                        liveStreamId = liveStreamId,
                     )
                 )
             }
@@ -1239,30 +1256,56 @@ class JellyfinRepositoryImpl(
         positionTicks: Long,
         playedPercentage: Int,
     ) {
+        postPlaybackStop(
+            itemId = itemId,
+            positionTicks = positionTicks,
+            playedPercentage = playedPercentage,
+            playSessionId = null,
+            mediaSourceId = null,
+            liveStreamId = null,
+        )
+    }
+
+    override suspend fun postPlaybackStop(
+        itemId: UUID,
+        positionTicks: Long,
+        playedPercentage: Int,
+        playSessionId: String?,
+        mediaSourceId: String?,
+        liveStreamId: String?,
+    ) {
         Timber.d("Sending stop $itemId")
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
             when {
                 playedPercentage < 10 -> {
-                    database.setPlaybackPositionTicks(itemId, userId, 0)
-                    database.setPlayed(userId, itemId, false)
+                    database.upsertPlaybackPositionTicks(itemId, userId, 0)
+                    database.upsertPlayed(userId, itemId, false)
                 }
                 playedPercentage > 90 -> {
-                    database.setPlaybackPositionTicks(itemId, userId, 0)
-                    database.setPlayed(userId, itemId, true)
+                    database.upsertPlaybackPositionTicks(itemId, userId, 0)
+                    database.upsertPlayed(userId, itemId, true)
                     cacheEvictionBus?.requestEviction(itemId)
                 }
                 else -> {
-                    database.setPlaybackPositionTicks(itemId, userId, positionTicks)
-                    database.setPlayed(userId, itemId, false)
+                    database.upsertPlaybackPositionTicks(itemId, userId, positionTicks)
+                    database.upsertPlayed(userId, itemId, false)
                 }
             }
             try {
                 jellyfinApi.sessionApi.reportPlaybackStopped(
-                    PlaybackStopInfo(itemId = itemId, positionTicks = positionTicks, failed = false)
+                    PlaybackStopInfo(
+                        itemId = itemId,
+                        positionTicks = positionTicks,
+                        failed = false,
+                        playSessionId = playSessionId,
+                        mediaSourceId = mediaSourceId,
+                        liveStreamId = liveStreamId,
+                    )
                 )
-            } catch (_: Exception) {
-                database.setUserDataToBeSynced(userId, itemId, true)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                database.upsertUserDataToBeSynced(userId, itemId, true)
             }
         }
     }
@@ -1272,10 +1315,28 @@ class JellyfinRepositoryImpl(
         positionTicks: Long,
         isPaused: Boolean,
     ) {
+        postPlaybackProgress(
+            itemId = itemId,
+            positionTicks = positionTicks,
+            isPaused = isPaused,
+            playSessionId = null,
+            mediaSourceId = null,
+            liveStreamId = null,
+        )
+    }
+
+    override suspend fun postPlaybackProgress(
+        itemId: UUID,
+        positionTicks: Long,
+        isPaused: Boolean,
+        playSessionId: String?,
+        mediaSourceId: String?,
+        liveStreamId: String?,
+    ) {
         Timber.d("Posting progress of $itemId, position: $positionTicks")
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
-            database.setPlaybackPositionTicks(itemId, userId, positionTicks)
+            database.upsertPlaybackPositionTicks(itemId, userId, positionTicks)
             try {
                 jellyfinApi.sessionApi.reportPlaybackProgress(
                     PlaybackProgressInfo(
@@ -1287,10 +1348,14 @@ class JellyfinRepositoryImpl(
                         repeatMode = RepeatMode.REPEAT_NONE,
                         playbackOrder = PlaybackOrder.DEFAULT,
                         positionTicks = positionTicks,
+                        playSessionId = playSessionId,
+                        mediaSourceId = mediaSourceId,
+                        liveStreamId = liveStreamId,
                     )
                 )
-            } catch (_: Exception) {
-                database.setUserDataToBeSynced(userId, itemId, true)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                database.upsertUserDataToBeSynced(userId, itemId, true)
             }
         }
     }
@@ -1298,11 +1363,13 @@ class JellyfinRepositoryImpl(
     override suspend fun markAsFavorite(itemId: UUID) {
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
-            database.setFavorite(userId, itemId, true)
+            database.upsertFavorite(userId, itemId, true)
             try {
-                jellyfinApi.userDataApi.markFavoriteItem(itemId)
-            } catch (_: Exception) {
-                database.setUserDataToBeSynced(userId, itemId, true)
+                jellyfinApi.userDataApi.markFavoriteItem(itemId = itemId, userId = userId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                database.upsertUserDataToBeSynced(userId, itemId, true)
+                throw e
             }
         }
     }
@@ -1310,11 +1377,13 @@ class JellyfinRepositoryImpl(
     override suspend fun unmarkAsFavorite(itemId: UUID) {
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
-            database.setFavorite(userId, itemId, false)
+            database.upsertFavorite(userId, itemId, false)
             try {
-                jellyfinApi.userDataApi.unmarkFavoriteItem(itemId)
-            } catch (_: Exception) {
-                database.setUserDataToBeSynced(userId, itemId, true)
+                jellyfinApi.userDataApi.unmarkFavoriteItem(itemId = itemId, userId = userId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                database.upsertUserDataToBeSynced(userId, itemId, true)
+                throw e
             }
         }
     }
@@ -1322,12 +1391,13 @@ class JellyfinRepositoryImpl(
     override suspend fun markAsPlayed(itemId: UUID) {
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
-            database.setPlayed(userId, itemId, true)
+            database.upsertPlayed(userId, itemId, true)
             cacheEvictionBus?.requestEviction(itemId)
             try {
-                jellyfinApi.userDataApi.markPlayedItem(itemId)
-            } catch (_: Exception) {
-                database.setUserDataToBeSynced(userId, itemId, true)
+                jellyfinApi.userDataApi.markPlayedItem(itemId = itemId, userId = userId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                database.upsertUserDataToBeSynced(userId, itemId, true)
             }
         }
     }
@@ -1335,11 +1405,12 @@ class JellyfinRepositoryImpl(
     override suspend fun markAsUnplayed(itemId: UUID) {
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
-            database.setPlayed(userId, itemId, false)
+            database.upsertPlayed(userId, itemId, false)
             try {
-                jellyfinApi.userDataApi.markUnplayedItem(itemId)
-            } catch (_: Exception) {
-                database.setUserDataToBeSynced(userId, itemId, true)
+                jellyfinApi.userDataApi.markUnplayedItem(itemId = itemId, userId = userId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                database.upsertUserDataToBeSynced(userId, itemId, true)
             }
         }
     }

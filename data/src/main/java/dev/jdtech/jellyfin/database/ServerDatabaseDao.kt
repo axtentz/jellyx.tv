@@ -254,10 +254,41 @@ interface ServerDatabaseDao {
     @Query("SELECT * FROM userdata WHERE userId = :userId AND itemId = :itemId AND toBeSynced = 1")
     suspend fun getUserDataToBeSynced(userId: UUID, itemId: UUID): JellyxUserDataDto?
 
+    @Query("SELECT * FROM userdata WHERE userId = :userId AND toBeSynced = 1")
+    suspend fun getAllUserDataToBeSynced(userId: UUID): List<JellyxUserDataDto>
+
     @Query(
         "UPDATE userdata SET toBeSynced = :toBeSynced WHERE itemId = :itemId AND userId = :userId"
     )
     suspend fun setUserDataToBeSynced(userId: UUID, itemId: UUID, toBeSynced: Boolean)
+
+    @Transaction
+    suspend fun upsertPlaybackPositionTicks(
+        itemId: UUID,
+        userId: UUID,
+        playbackPositionTicks: Long,
+    ) {
+        getUserDataOrCreateNew(itemId, userId)
+        setPlaybackPositionTicks(itemId, userId, playbackPositionTicks)
+    }
+
+    @Transaction
+    suspend fun upsertPlayed(userId: UUID, itemId: UUID, played: Boolean) {
+        getUserDataOrCreateNew(itemId, userId)
+        setPlayed(userId, itemId, played)
+    }
+
+    @Transaction
+    suspend fun upsertFavorite(userId: UUID, itemId: UUID, favorite: Boolean) {
+        getUserDataOrCreateNew(itemId, userId)
+        setFavorite(userId, itemId, favorite)
+    }
+
+    @Transaction
+    suspend fun upsertUserDataToBeSynced(userId: UUID, itemId: UUID, toBeSynced: Boolean) {
+        getUserDataOrCreateNew(itemId, userId)
+        setUserDataToBeSynced(userId, itemId, toBeSynced)
+    }
 
     @Query("SELECT * FROM movies WHERE serverId = :serverId AND name LIKE '%' || :name || '%'")
     suspend fun searchMovies(serverId: String, name: String): List<JellyxMovieDto>

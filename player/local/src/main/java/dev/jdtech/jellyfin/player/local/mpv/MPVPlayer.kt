@@ -60,6 +60,7 @@ data class MpvPlaybackStats(
     val audioSampleRate: Int? = null,
     val audioBitrateBps: Long? = null,
     val audioLang: String? = null,
+    val audioOutput: String? = null,
     val droppedFrames: Int = 0,
     val decoderDroppedFrames: Int = 0,
     val voDelayedFrames: Int = 0,
@@ -228,6 +229,9 @@ class MPVPlayer(
         mpvLib.setOptionString("profile", "fast")
         mpvLib.setOptionString("vo", effectiveVideoOutput)
         mpvLib.setOptionString("ao", effectiveAudioOutput)
+        if (isLowEndProfile || Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
+            mpvLib.setOptionString("audio-format", "s16")
+        }
         mpvLib.setOptionString("gpu-context", "android")
         mpvLib.setOptionString("opengl-es", "yes")
         mpvLib.setOptionString("keepaspect", "yes")
@@ -269,7 +273,8 @@ class MPVPlayer(
         mpvLib.setOptionString("cache-pause-wait", if (isLiveTvMode) "1.5" else "4")
         val (maxBytes, maxBackBytes) =
             when {
-                isLowRamDevice || totalRamMb <= 2048L -> "56MiB" to "16MiB"
+                totalRamMb <= 1536L -> "36MiB" to "12MiB"
+                isLowRamDevice || totalRamMb <= 2500L -> "56MiB" to "16MiB"
                 totalRamMb <= 3500L -> "64MiB" to "24MiB"
                 totalRamMb >= 4000L -> "128MiB" to "48MiB"
                 else -> "96MiB" to "32MiB"
@@ -287,15 +292,11 @@ class MPVPlayer(
         mpvLib.setOptionString("sub-border-size", "2.5")
 
         // Language
-        // Split on "-" and use last part because media3 does some weird mapping
-        // See
-        // https://github.com/androidx/media/blob/1.4.0/libraries/common/src/main/java/androidx/media3/common/util/Util.java#L3742
         trackSelectionParameters.preferredAudioLanguages.firstOrNull()?.let {
-            mpvLib.setOptionString("alang", it.split("-").last())
+            mpvLib.setOptionString("alang", resolveMpvLanguageList(it))
         }
         trackSelectionParameters.preferredTextLanguages.firstOrNull()?.let {
-            println(it.split("-").last())
-            mpvLib.setOptionString("slang", it.split("-").last())
+            mpvLib.setOptionString("slang", resolveMpvLanguageList(it))
         }
 
         // Other options
@@ -332,12 +333,6 @@ class MPVPlayer(
                 Property("audio-codec", MpvFormat.MPV_FORMAT_STRING),
             )
             .forEach { (name, format) -> mpvLib.observeProperty(name, format) }
-
-        val audioSessionId = audioManager.generateAudioSessionId()
-        if (audioSessionId != AudioManager.ERROR) {
-            mpvLib.setPropertyInt("audiotrack-session-id", audioSessionId)
-            mpvLib.setPropertyInt("aaudio-session-id", audioSessionId)
-        }
 
         if (handleAudioFocus) {
             audioFocusRequest =
@@ -666,7 +661,7 @@ class MPVPlayer(
                     val idleActive = mpvLib.getPropertyBoolean("idle-active") == true
                     val mpvError =
                         mpvLib.getPropertyString("error")
-                            ?: mpvLib.getPropertyInt("err")?.toString()
+                            ?: mpvLib.getPropertyInt("err")?.takeIf { it != 0 }?.toString()
                     if (mpvFileLoadAttempted && !eofReached && !isPlayerReady && idleActive && playbackState == STATE_BUFFERING) {
                         mpvFileLoadAttempted = false
                         Timber.w(
@@ -684,6 +679,31 @@ class MPVPlayer(
                             )
                         listeners.sendEvent(EVENT_PLAYER_ERROR) { listener ->
                             listener.onPlayerError(loadException)
+                        }
+                    } else if (
+                        isPlayerReady &&
+                            !eofReached &&
+                            !isReleased &&
+                            currentPlayWhenReady &&
+                            (mpvError != null || idleActive)
+                    ) {
+                        mpvFileLoadAttempted = false
+                        Timber.w(
+                            "MPV_EVENT_END_FILE unexpected mid-playback drop: mediaId=%s, uri=%s, idle=%b, error=%s",
+                            currentMediaItem?.mediaId ?: "none",
+                            currentMediaItem?.localConfiguration?.uri?.toString().orEmpty(),
+                            idleActive,
+                            mpvError ?: "none",
+                        )
+                        setPlayerStateAndNotifyIfChanged(playbackState = STATE_IDLE)
+                        val dropException =
+                            PlaybackException(
+                                "libmpv playback dropped unexpectedly",
+                                null,
+                                PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                            )
+                        listeners.sendEvent(EVENT_PLAYER_ERROR) { listener ->
+                            listener.onPlayerError(dropException)
                         }
                     } else if (mpvError != null || (!eofReached && !isPlayerReady)) {
                         Timber.w(
@@ -722,6 +742,12 @@ class MPVPlayer(
                             Timber.d("Starting playback...")
                         }
                         mpvLib.setPropertyBoolean("pause", !currentPlayWhenReady)
+                        Timber.i(
+                            "MPV playback ready: ao=%s, audioCodec=%s, channels=%s",
+                            mpvLib.getPropertyString("current-ao"),
+                            mpvLib.getPropertyString("audio-codec-name"),
+                            mpvLib.getPropertyInt("audio-params/channel-count"),
+                        )
                         for (videoListener in videoListeners) {
                             videoListener.onRenderedFirstFrame()
                         }
@@ -756,25 +782,17 @@ class MPVPlayer(
         playWhenReadyChangeReason: Int = PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST,
         @Player.State playbackState: Int = getPlaybackState(),
     ) {
-        var playerStateChanged = false
         val wasPlaying = isPlaying
         if (playbackState != getPlaybackState()) {
             this.playbackState = playbackState
             listeners.queueEvent(EVENT_PLAYBACK_STATE_CHANGED) { listener ->
                 listener.onPlaybackStateChanged(playbackState)
             }
-            playerStateChanged = true
         }
         if (playWhenReady != getPlayWhenReady()) {
             this.currentPlayWhenReady = playWhenReady
             listeners.queueEvent(EVENT_PLAY_WHEN_READY_CHANGED) { listener ->
                 listener.onPlayWhenReadyChanged(playWhenReady, playWhenReadyChangeReason)
-            }
-            playerStateChanged = true
-        }
-        if (playerStateChanged) {
-            listeners.queueEvent(C.INDEX_UNSET) { listener ->
-                listener.onPlaybackStateChanged(playbackState)
             }
         }
         if (wasPlaying != isPlaying) {
@@ -1421,8 +1439,8 @@ class MPVPlayer(
                         /* command= */ "sub-add",
                         /* url= */ resolveMpvLoadPath("${subtitle.uri}"),
                         /* flags= */ "auto",
-                        /* title= */ "${subtitle.label}",
-                        /* lang= */ "${subtitle.language}",
+                        /* title= */ subtitle.label.orEmpty(),
+                        /* lang= */ subtitle.language.orEmpty(),
                     )
                 )
             }
@@ -1528,6 +1546,13 @@ class MPVPlayer(
     override fun setTrackSelectionParameters(parameters: TrackSelectionParameters) {
         trackSelectionParameters = parameters
         if (isReleased) return
+
+        parameters.preferredAudioLanguages.firstOrNull()?.let {
+            mpvLib.setPropertyString("alang", resolveMpvLanguageList(it))
+        }
+        parameters.preferredTextLanguages.firstOrNull()?.let {
+            mpvLib.setPropertyString("slang", resolveMpvLanguageList(it))
+        }
 
         // Disabled track types
         val disabledTrackTypes =
@@ -1656,6 +1681,8 @@ class MPVPlayer(
                     mpvLib.getPropertyDouble("audio-bitrate")?.takeIf { it > 0.0 }?.toLong()
                 val audioLang =
                     mpvLib.getPropertyString("current-tracks/audio/lang")?.takeIf { it.isNotBlank() }
+                val audioOutput =
+                    mpvLib.getPropertyString("current-ao")?.takeIf { it.isNotBlank() }
                 val droppedFrames = mpvLib.getPropertyInt("frame-drop-count") ?: 0
                 val decoderDroppedFrames = mpvLib.getPropertyInt("decoder-frame-drop-count") ?: 0
                 val voDelayedFrames = mpvLib.getPropertyInt("vo-delayed-frame-count") ?: 0
@@ -1675,6 +1702,7 @@ class MPVPlayer(
                     audioSampleRate = audioSampleRate,
                     audioBitrateBps = audioBitrateBps,
                     audioLang = audioLang,
+                    audioOutput = audioOutput,
                     droppedFrames = droppedFrames,
                     decoderDroppedFrames = decoderDroppedFrames,
                     voDelayedFrames = voDelayedFrames,
@@ -2142,6 +2170,15 @@ class MPVPlayer(
     companion object {
         /** Fraction to which audio volume is ducked on loss of audio focus */
         private const val AUDIO_FOCUS_DUCKING = 0.5f
+
+        internal fun resolveMpvLanguageList(lang: String): String {
+            val normalized = lang.trim().lowercase()
+            return when {
+                normalized in setOf("spa", "es-419", "es", "lat") -> "spa,es-419,es,lat"
+                normalized.startsWith("es-") -> "$normalized,spa,es-419,es,lat"
+                else -> normalized.split("-").last()
+            }
+        }
 
         internal fun isLocalMediaPath(uriStr: String): Boolean =
             MpvOptionsResolver.isLocalMediaPath(uriStr)

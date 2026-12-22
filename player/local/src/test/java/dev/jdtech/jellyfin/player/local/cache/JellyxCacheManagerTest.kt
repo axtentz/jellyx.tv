@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.net.Uri
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.cache.SimpleCache
 import dev.jdtech.jellyfin.cache.MediaCacheEvictionBus
 import io.mockk.every
 import io.mockk.mockk
@@ -77,11 +78,11 @@ class JellyxCacheManagerTest {
             assertTrue(offlineDownload.exists())
 
             // Switch to a different content item: streaming cache must purge automatically,
-            // while voluntary offline_cache stays untouched
+            // while GPU shader cache (mpv) and voluntary offline_cache stay untouched
             val differentItemRelaunch = JellyxCacheManager(context, MediaCacheEvictionBus())
             differentItemRelaunch.prepareForPlayback(itemB)
             assertFalse(cachedChunk.exists())
-            assertFalse(mpvTemp.exists())
+            assertTrue(mpvTemp.exists())
             assertTrue(offlineDownload.exists())
         }
 
@@ -195,5 +196,69 @@ class JellyxCacheManagerTest {
         verify(exactly = 2) { directSource.open(any()) }
         assertFalse(simpleCacheCreated)
     }
+
+    @Test
+    fun `evictItemSync matches both hyphenated and 32-hex UUID cache keys case-insensitively`() =
+        runTest {
+            val targetId = UUID.fromString("12345678-90ab-cdef-1234-567890abcdef")
+            val otherId = UUID.fromString("fedcba09-8765-4321-fedc-ba0987654321")
+
+            val keyHyphenLower = "https://jellyx.test/Videos/$targetId/stream.mkv"
+            val keyHyphenUpper = "https://jellyx.test/Videos/${targetId.toString().uppercase()}/sub.srt"
+            val keyCompactLower = "https://jellyx.test/Videos/1234567890abcdef1234567890abcdef/stream.mkv"
+            val keyCompactUpper = "https://jellyx.test/Videos/1234567890ABCDEF1234567890ABCDEF/audio.mka"
+            val keyOther = "https://jellyx.test/Videos/${otherId.toString().replace("-", "")}/stream.mkv"
+
+            val mockCache = mockk<SimpleCache>(relaxed = true)
+            every { mockCache.keys } returns
+                setOf(keyHyphenLower, keyHyphenUpper, keyCompactLower, keyCompactUpper, keyOther)
+
+            val manager = JellyxCacheManager(context, MediaCacheEvictionBus())
+            manager.simpleCacheFactory = { mockCache }
+            manager.simpleCache // initialize simpleCacheInstance
+
+            manager.evictItemSync(targetId)
+
+            verify(exactly = 1) { mockCache.removeResource(keyHyphenLower) }
+            verify(exactly = 1) { mockCache.removeResource(keyHyphenUpper) }
+            verify(exactly = 1) { mockCache.removeResource(keyCompactLower) }
+            verify(exactly = 1) { mockCache.removeResource(keyCompactUpper) }
+            verify(exactly = 0) { mockCache.removeResource(keyOther) }
+        }
+
+    @Test
+    fun `prepareForPlayback matches both hyphenated and 32-hex UUID keys and preserves mpv shader cache`() =
+        runTest {
+            val targetId = UUID.fromString("12345678-90ab-cdef-1234-567890abcdef")
+            val otherId = UUID.fromString("fedcba09-8765-4321-fedc-ba0987654321")
+
+            val targetHyphenKey = "https://jellyx.test/Videos/$targetId/stream.mkv"
+            val targetCompactKey =
+                "https://jellyx.test/Videos/${targetId.toString().replace("-", "").uppercase()}/stream.mkv"
+            val otherHyphenKey = "https://jellyx.test/Videos/$otherId/stream.mkv"
+            val otherCompactKey =
+                "https://jellyx.test/Videos/${otherId.toString().replace("-", "")}/stream.mkv"
+
+            val mockCache = mockk<SimpleCache>(relaxed = true)
+            every { mockCache.keys } returns
+                setOf(targetHyphenKey, targetCompactKey, otherHyphenKey, otherCompactKey)
+
+            val mpvShader = File(cacheDir, "mpv/shader.bin").apply {
+                parentFile?.mkdirs()
+                writeText("gpu-shader")
+            }
+
+            val manager = JellyxCacheManager(context, MediaCacheEvictionBus())
+            manager.simpleCacheFactory = { mockCache }
+            manager.simpleCache
+
+            manager.prepareForPlayback(targetId, clearMpvCache = true)
+
+            verify(exactly = 0) { mockCache.removeResource(targetHyphenKey) }
+            verify(exactly = 0) { mockCache.removeResource(targetCompactKey) }
+            verify(exactly = 1) { mockCache.removeResource(otherHyphenKey) }
+            verify(exactly = 1) { mockCache.removeResource(otherCompactKey) }
+            assertTrue(mpvShader.exists())
+        }
 }
 

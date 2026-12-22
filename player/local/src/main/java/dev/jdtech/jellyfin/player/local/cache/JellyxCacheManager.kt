@@ -168,14 +168,20 @@ constructor(
         ioScope.launch { evictItemSync(itemId) }
     }
 
+    private fun matchesItemId(key: String, itemId: UUID): Boolean {
+        val hyphenated = itemId.toString()
+        val compact = hyphenated.replace("-", "")
+        return key.contains(hyphenated, ignoreCase = true) ||
+            key.contains(compact, ignoreCase = true)
+    }
+
     suspend fun evictItemSync(itemId: UUID) =
         withContext(Dispatchers.IO) {
             synchronized(cacheLock) {
                 try {
                     val activeCache = simpleCacheInstance ?: return@withContext
-                    val idToken = itemId.toString()
                     val matchingKeys =
-                        activeCache.keys.filter { key -> key.contains(idToken, ignoreCase = true) }
+                        activeCache.keys.filter { key -> matchesItemId(key, itemId) }
                     matchingKeys.forEach { key -> activeCache.removeResource(key) }
                     if (matchingKeys.isNotEmpty()) {
                         Timber.d("Evicted %d cached keys for item %s", matchingKeys.size, itemId)
@@ -186,7 +192,10 @@ constructor(
             }
         }
 
-    suspend fun prepareForPlayback(itemId: UUID?, clearMpvCache: Boolean = true) =
+    suspend fun prepareForPlayback(
+        itemId: UUID?,
+        @Suppress("UNUSED_PARAMETER") clearMpvCache: Boolean = true,
+    ) =
         withContext(Dispatchers.IO) {
             synchronized(cacheLock) {
                 val previousItemId = readLastCachedItemId()
@@ -195,13 +204,12 @@ constructor(
                     return@withContext
                 }
 
-                val targetToken = itemId?.toString()
                 runCatching {
                     val activeCache = simpleCacheInstance
                     if (activeCache != null) {
                         val keysToRemove =
                             activeCache.keys.filter { key ->
-                                targetToken == null || !key.contains(targetToken, ignoreCase = true)
+                                itemId == null || !matchesItemId(key, itemId)
                             }
                         keysToRemove.forEach { key -> runCatching { activeCache.removeResource(key) } }
                         if (keysToRemove.isNotEmpty()) {
@@ -217,9 +225,6 @@ constructor(
                     }
                 }.onFailure { Timber.w(it, "Failed to purge stale playback cache") }
 
-                if (clearMpvCache) {
-                    runCatching { File(context.cacheDir, MPV_CACHE_DIR_NAME).deleteRecursively() }
-                }
                 writeLastCachedItemId(itemId)
                 deleteLegacyCacheDir()
             }

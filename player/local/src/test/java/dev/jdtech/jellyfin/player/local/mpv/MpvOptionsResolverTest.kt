@@ -45,5 +45,54 @@ class MpvOptionsResolverTest {
         assertFalse(MpvOptionsResolver.resolveLavfStreamOptions(isLiveTvMode = false).contains("reconnect_streamed"))
         assertTrue(MpvOptionsResolver.resolveLavfStreamOptions(isLiveTvMode = true).contains("reconnect_streamed=1"))
     }
+
+    @Test
+    fun `audio output resolves fallback chain for Fire TV Stick and Redmi 12`() {
+        assertEquals(
+            "audiotrack,opensles,aaudio",
+            MpvOptionsResolver.resolveEffectiveAudioOutput(
+                audioOutput = "aaudio",
+                isLowRamDevice = true,
+                totalRamMb = 1024L,
+                sdkInt = 28,
+            ),
+        )
+        assertEquals(
+            "audiotrack,opensles,aaudio",
+            MpvOptionsResolver.resolveEffectiveAudioOutput(
+                audioOutput = "audiotrack",
+                isLowRamDevice = true,
+                totalRamMb = 1024L,
+                sdkInt = 28,
+            ),
+        )
+        assertEquals(
+            "aaudio,audiotrack,opensles",
+            MpvOptionsResolver.resolveEffectiveAudioOutput(
+                audioOutput = "aaudio",
+                isLowRamDevice = false,
+                totalRamMb = 8192L,
+                sdkInt = 35,
+            ),
+        )
+        assertEquals(
+            "opensles,audiotrack,aaudio",
+            MpvOptionsResolver.resolveEffectiveAudioOutput(
+                audioOutput = "opensles",
+                isLowRamDevice = false,
+                totalRamMb = 8192L,
+                sdkInt = 35,
+            ),
+        )
+        assertEquals(
+            "audiotrack,opensles",
+            MpvOptionsResolver.resolveEffectiveAudioOutput(
+                audioOutput = "audiotrack,opensles",
+                isLowRamDevice = true,
+                totalRamMb = 1024L,
+                sdkInt = 28,
+            ),
+        )
+    }
 }
 

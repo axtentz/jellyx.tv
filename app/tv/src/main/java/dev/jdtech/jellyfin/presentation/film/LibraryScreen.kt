@@ -41,6 +41,7 @@ import dev.jdtech.jellyfin.film.presentation.library.LibraryAction
 import dev.jdtech.jellyfin.film.presentation.library.LibraryState
 import dev.jdtech.jellyfin.film.presentation.library.LibraryViewModel
 import dev.jdtech.jellyfin.models.CollectionType
+import dev.jdtech.jellyfin.models.JellyxBoxSet
 import dev.jdtech.jellyfin.models.JellyxChannel
 import dev.jdtech.jellyfin.models.JellyxFolder
 import dev.jdtech.jellyfin.models.JellyxItem
@@ -64,6 +65,7 @@ fun LibraryScreen(
     navigateToLibrary: (libraryId: UUID, libraryName: String, libraryType: CollectionType) -> Unit,
     navigateToMovie: (itemId: UUID) -> Unit,
     navigateToShow: (itemId: UUID) -> Unit,
+    navigateToCollection: (itemId: UUID, itemName: String) -> Unit = { _, _ -> },
     navigateToPlayer: (itemId: UUID, itemKind: BaseItemKind) -> Unit = { _, _ -> },
     viewModel: LibraryViewModel = hiltViewModel(),
 ) {
@@ -88,6 +90,7 @@ fun LibraryScreen(
                     when (action.item) {
                         is JellyxMovie -> navigateToMovie(action.item.id)
                         is JellyxShow -> navigateToShow(action.item.id)
+                        is JellyxBoxSet -> navigateToCollection(action.item.id, action.item.name)
                         is JellyxChannel ->
                             navigateToPlayer(action.item.id, BaseItemKind.TV_CHANNEL)
                         is JellyxFolder ->

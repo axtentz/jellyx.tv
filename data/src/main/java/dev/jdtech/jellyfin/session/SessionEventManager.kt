@@ -212,7 +212,6 @@ class SessionEventManager(private val jellyfinApi: JellyfinApi) {
                 "screen",
                 "limit",
                 "límite",
-                "dispositivo",
                 "strike",
                 "exceso",
                 "sesión",

@@ -20,6 +20,7 @@ import androidx.navigation3.ui.NavDisplay
 import dev.jdtech.jellyfin.models.JellyxSeason
 import dev.jdtech.jellyfin.navigation.navigateOrReuse
 import dev.jdtech.jellyfin.navigation.resumedAction
+import dev.jdtech.jellyfin.presentation.film.CollectionScreen
 import dev.jdtech.jellyfin.presentation.film.LibraryScreen
 import dev.jdtech.jellyfin.presentation.film.SeasonScreen
 import dev.jdtech.jellyfin.presentation.film.ShowScreen
@@ -37,7 +38,10 @@ import dev.jdtech.jellyfin.ui.MainScreen
 import dev.jdtech.jellyfin.ui.MovieScreen
 import dev.jdtech.jellyfin.ui.PlayerScreen
 import java.util.UUID
+import kotlinx.serialization.Serializable
 import org.jellyfin.sdk.model.api.BaseItemKind
+
+@Serializable data class CollectionRoute(val collectionId: String, val collectionName: String) : NavKey
 
 @Composable
 fun NavigationRoot(
@@ -248,6 +252,15 @@ private fun EntryProviderScope<NavKey>.tvEntries(
                 },
             navigateToMovie = resumedAction { itemId -> navigate(MovieRoute(itemId.toString())) },
             navigateToShow = resumedAction { itemId -> navigate(ShowRoute(itemId.toString())) },
+            navigateToCollection =
+                resumedAction { itemId, itemName ->
+                    navigate(
+                        CollectionRoute(
+                            collectionId = itemId.toString(),
+                            collectionName = itemName,
+                        )
+                    )
+                },
             navigateToPlayer =
                 resumedAction { itemId, itemKind ->
                     navigate(
@@ -275,6 +288,34 @@ private fun EntryProviderScope<NavKey>.tvEntries(
                         )
                     )
                 },
+            navigateToMovie = resumedAction { itemId -> navigate(MovieRoute(itemId.toString())) },
+            navigateToShow = resumedAction { itemId -> navigate(ShowRoute(itemId.toString())) },
+            navigateToCollection =
+                resumedAction { itemId, itemName ->
+                    navigate(
+                        CollectionRoute(
+                            collectionId = itemId.toString(),
+                            collectionName = itemName,
+                        )
+                    )
+                },
+            navigateToPlayer =
+                resumedAction { itemId, itemKind ->
+                    navigate(
+                        PlayerRoute(itemId = itemId.toString(), itemKind = itemKind.serialName)
+                    )
+                },
+        )
+    }
+    entry<CollectionRoute> { key ->
+        val parsedId = runCatching { UUID.fromString(key.collectionId) }.getOrNull()
+        if (parsedId == null) {
+            LaunchedEffect(key.collectionId) { goBack() }
+            return@entry
+        }
+        CollectionScreen(
+            collectionId = parsedId,
+            collectionName = key.collectionName,
             navigateToMovie = resumedAction { itemId -> navigate(MovieRoute(itemId.toString())) },
             navigateToShow = resumedAction { itemId -> navigate(ShowRoute(itemId.toString())) },
             navigateToPlayer =

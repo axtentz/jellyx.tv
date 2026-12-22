@@ -61,6 +61,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -268,10 +269,25 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(5000L)
-            viewModel.updatePlaybackProgress()
+    LaunchedEffect(lifecycleOwner, activePlayer) {
+        var pausedSinceMs = 0L
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            pausedSinceMs = 0L
+            while (true) {
+                delay(5000L)
+                if (activePlayer.isPlaying) {
+                    pausedSinceMs = 0L
+                    viewModel.updatePlaybackProgress()
+                } else {
+                    val now = SystemClock.elapsedRealtime()
+                    if (pausedSinceMs == 0L) {
+                        pausedSinceMs = now
+                        viewModel.updatePlaybackProgress()
+                    } else if (now - pausedSinceMs < 60_000L) {
+                        viewModel.updatePlaybackProgress()
+                    }
+                }
+            }
         }
     }
 

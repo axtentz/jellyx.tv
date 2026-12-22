@@ -11,9 +11,11 @@ import dev.jdtech.jellyfin.settings.domain.AppPreferences
 import dev.jdtech.jellyfin.utils.Downloader
 import java.util.UUID
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jellyfin.sdk.model.api.PersonKind
@@ -79,15 +81,31 @@ constructor(
                 }
             }
             is EpisodeAction.MarkAsFavorite -> {
+                val previousFavorite = _state.value.episode?.favorite ?: false
+                _state.update { it.copy(episode = it.episode?.copy(favorite = true)) }
                 viewModelScope.launch {
-                    repository.markAsFavorite(episodeId)
-                    loadEpisode(episodeId)
+                    runCatching { repository.markAsFavorite(episodeId) }
+                        .onSuccess { loadEpisode(episodeId) }
+                        .onFailure { e ->
+                            if (e is CancellationException) throw e
+                            _state.update {
+                                it.copy(episode = it.episode?.copy(favorite = previousFavorite))
+                            }
+                        }
                 }
             }
             is EpisodeAction.UnmarkAsFavorite -> {
+                val previousFavorite = _state.value.episode?.favorite ?: true
+                _state.update { it.copy(episode = it.episode?.copy(favorite = false)) }
                 viewModelScope.launch {
-                    repository.unmarkAsFavorite(episodeId)
-                    loadEpisode(episodeId)
+                    runCatching { repository.unmarkAsFavorite(episodeId) }
+                        .onSuccess { loadEpisode(episodeId) }
+                        .onFailure { e ->
+                            if (e is CancellationException) throw e
+                            _state.update {
+                                it.copy(episode = it.episode?.copy(favorite = previousFavorite))
+                            }
+                        }
                 }
             }
             else -> Unit

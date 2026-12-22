@@ -19,9 +19,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
@@ -72,6 +76,7 @@ sealed interface ManualReportResult {
 }
 
 object DebugTelemetry {
+    private const val TAG = "DebugTelemetry"
     private const val EVENTS_PATH = "/v1/events"
     private const val PREFS_NAME = "jellyx_debug_telemetry"
     private const val KEY_BLOCKED_UNTIL = "blocked_until_ms"
@@ -94,12 +99,13 @@ object DebugTelemetry {
     private val lineTimestampFormat =
         ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US) }
 
-    @Volatile private var config: DebugTelemetryConfig? = null
+    @Volatile internal var config: DebugTelemetryConfig? = null
     @Volatile private var appContext: Context? = null
     @Volatile private var deviceId: String = "unknown"
-    @Volatile private var usernameProvider: (suspend () -> String?)? = null
-    @Volatile private var circuitBreaker: TelemetryCircuitBreaker = TelemetryCircuitBreaker()
-    @Volatile private var httpClient: OkHttpClient? = null
+    @Volatile internal var usernameProvider: (suspend () -> String?)? = null
+    @Volatile internal var lastKnownUsername: String? = null
+    @Volatile internal var circuitBreaker: TelemetryCircuitBreaker = TelemetryCircuitBreaker()
+    @Volatile internal var httpClient: OkHttpClient? = null
 
     fun install(
         context: Context,
@@ -142,7 +148,33 @@ object DebugTelemetry {
             }
         }
 
-        scope.launch { flushPendingCrashIfAny(ctx) }
+        scope.launch {
+            flushPendingCrashIfAny(ctx)
+            runCatching { sendSessionStartPing(config) }
+        }
+    }
+
+    internal suspend fun sendSessionStartPing(cfg: DebugTelemetryConfig) {
+        if (!cfg.enabled) return
+        runCatching {
+            val username = resolveUsernameSafe()
+            val payload =
+                buildEventPayloadJson(
+                    config = cfg,
+                    deviceId = deviceId,
+                    username = username,
+                    severity = "INFO",
+                    eventType = "debug_session_start",
+                    playback = null,
+                    error = null,
+                    clientLogs =
+                        listOf(
+                            "debug_session_start platform=${cfg.platform} version=${cfg.appVersion} isTv=${cfg.isTv}",
+                        ),
+                    stacktrace = null,
+                )
+            postEvent(cfg, payload)
+        }
     }
 
     fun reportPlaybackError(
@@ -237,10 +269,15 @@ object DebugTelemetry {
         val cfg = config ?: return ManualReportResult.Disabled
         if (!cfg.enabled) return ManualReportResult.Disabled
         if (cfg.baseUrl.isBlank() || cfg.keyId.isBlank() || cfg.secret.isBlank()) {
+            Log.w(
+                TAG,
+                "Manual telemetry report skipped: missing credentials (baseUrlPresent=${cfg.baseUrl.isNotBlank()}, keyIdPresent=${cfg.keyId.isNotBlank()}, secretPresent=${cfg.secret.isNotBlank()})",
+            )
             return ManualReportResult.MissingCredentials
         }
         if (circuitBreaker.isOpen()) {
             val mins = ((circuitBreaker.remainingCooldownMs() + 59_999L) / 60_000L).coerceAtLeast(1L)
+            Log.w(TAG, "Manual telemetry report skipped: circuit breaker open (${mins}m remaining)")
             return ManualReportResult.CircuitBreakerOpen(mins)
         }
         return withContext(Dispatchers.IO) {
@@ -312,7 +349,7 @@ object DebugTelemetry {
             if (playback != null) {
                 putJsonObject("playback") {
                     playback.itemId?.let { put("item_id", it) }
-                    playback.itemName?.let { put("item_name", it) }
+                    playback.itemName?.let { put("item_name", it.take(256)) }
                     playback.playMethod?.let { put("play_method", it) }
                     playback.videoCodec?.let { put("video_codec", it) }
                     playback.audioCodec?.let { put("audio_codec", it) }
@@ -322,9 +359,9 @@ object DebugTelemetry {
             if (error != null) {
                 putJsonObject("error") {
                     put("code", error.code)
-                    put("message", DebugLogSanitizer.sanitize(error.message))
+                    put("message", DebugLogSanitizer.sanitize(error.message).take(2048))
                     put("domain", error.domain)
-                    error.httpStatus?.let { put("http_status", it) }
+                    error.httpStatus?.takeIf { it in 100..599 }?.let { put("http_status", it) }
                     put("is_fatal", error.isFatal)
                 }
             }
@@ -339,13 +376,18 @@ object DebugTelemetry {
         return root.toString()
     }
 
-    private fun postEvent(cfg: DebugTelemetryConfig, payloadJson: String): ManualReportResult {
+    internal fun postEvent(cfg: DebugTelemetryConfig, payloadJson: String): ManualReportResult {
         if (!cfg.enabled) return ManualReportResult.Disabled
         if (cfg.baseUrl.isBlank() || cfg.keyId.isBlank() || cfg.secret.isBlank()) {
+            Log.w(
+                TAG,
+                "Telemetry skipped: missing credentials (baseUrlPresent=${cfg.baseUrl.isNotBlank()}, keyIdPresent=${cfg.keyId.isNotBlank()}, secretPresent=${cfg.secret.isNotBlank()})",
+            )
             return ManualReportResult.MissingCredentials
         }
         if (circuitBreaker.isOpen()) {
             val mins = ((circuitBreaker.remainingCooldownMs() + 59_999L) / 60_000L).coerceAtLeast(1L)
+            Log.w(TAG, "Telemetry skipped: circuit breaker open (${mins}m remaining)")
             return ManualReportResult.CircuitBreakerOpen(mins)
         }
         val client = httpClient ?: return ManualReportResult.Disabled
@@ -372,17 +414,43 @@ object DebugTelemetry {
         return try {
             client.newCall(request).execute().use { response ->
                 when (response.code) {
-                    200, 201 -> ManualReportResult.Sent
-                    202 -> ManualReportResult.IgnoredByAllowlist
+                    200, 201, 202 -> {
+                        val body = response.body.string()
+                        val status =
+                            runCatching {
+                                    Json.parseToJsonElement(body)
+                                        .jsonObject["status"]
+                                        ?.jsonPrimitive
+                                        ?.contentOrNull
+                                }
+                                .getOrNull()
+                        if (status.equals("ignored", ignoreCase = true)) {
+                            ManualReportResult.IgnoredByAllowlist
+                        } else {
+                            ManualReportResult.Sent
+                        }
+                    }
                     401, 403 -> {
                         circuitBreaker.tripOnAuthFailure()
+                        Log.w(
+                            TAG,
+                            "Telemetry auth failed with HTTP ${response.code}; tripping circuit breaker for 30m",
+                        )
                         ManualReportResult.CircuitBreakerOpen(30L)
                     }
-                    else -> ManualReportResult.Failed("HTTP ${response.code}")
+                    else -> {
+                        Log.w(TAG, "Telemetry upload failed with HTTP ${response.code}")
+                        ManualReportResult.Failed("HTTP ${response.code}")
+                    }
                 }
             }
         } catch (t: Throwable) {
-            ManualReportResult.Failed(t.message ?: t.javaClass.simpleName)
+            val reason = t.message ?: t.javaClass.simpleName
+            Log.w(
+                TAG,
+                "Telemetry upload error: ${t.javaClass.simpleName}: ${DebugLogSanitizer.sanitize(reason)}",
+            )
+            ManualReportResult.Failed(reason)
         }
     }
 
@@ -394,7 +462,7 @@ object DebugTelemetry {
             buildEventPayloadJson(
                 config = cfg,
                 deviceId = deviceId,
-                username = null,
+                username = lastKnownUsername,
                 severity = "FATAL",
                 eventType = "app_crash",
                 playback = null,
@@ -446,19 +514,27 @@ object DebugTelemetry {
         }
     }
 
-    private fun flushPendingCrashIfAny(ctx: Context) {
+    internal fun flushPendingCrashIfAny(ctx: Context) {
         val cfg = config ?: return
         val file = File(ctx.filesDir, PENDING_CRASH_REL_PATH)
         if (!file.exists() || !file.isFile) return
         val payload = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
-        runCatching { file.delete() }
-        if (!payload.isNullOrBlank()) {
-            postEvent(cfg, payload)
+        if (payload.isNullOrBlank()) {
+            runCatching { file.delete() }
+            return
+        }
+        val result = postEvent(cfg, payload)
+        if (result is ManualReportResult.Sent || result is ManualReportResult.IgnoredByAllowlist) {
+            runCatching { file.delete() }
         }
     }
 
     private suspend fun resolveUsernameSafe(): String? {
-        return runCatching { usernameProvider?.invoke() }.getOrNull()
+        val resolved = runCatching { usernameProvider?.invoke() }.getOrNull()
+        if (!resolved.isNullOrBlank()) {
+            lastKnownUsername = resolved
+        }
+        return resolved
     }
 
     @SuppressLint("HardwareIds")

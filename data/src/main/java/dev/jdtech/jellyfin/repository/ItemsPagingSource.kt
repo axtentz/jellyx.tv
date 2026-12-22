@@ -35,8 +35,10 @@ class ItemsPagingSource(
                 )
             LoadResult.Page(
                 data = items,
-                prevKey = if (position == 0) null else position - params.loadSize,
-                nextKey = if (items.isEmpty()) null else position + params.loadSize,
+                prevKey = if (position == 0) null else (position - params.loadSize).coerceAtLeast(0),
+                nextKey =
+                    if (items.isEmpty() || items.size < params.loadSize) null
+                    else position + items.size,
             )
         } catch (e: Exception) {
             LoadResult.Error(e)

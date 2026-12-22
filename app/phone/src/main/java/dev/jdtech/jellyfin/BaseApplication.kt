@@ -5,9 +5,7 @@ import android.os.Build
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
-import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import coil3.ImageLoader
@@ -125,17 +123,7 @@ class BaseApplication : Application(), Configuration.Provider, SingletonImageLoa
     }
 
     private fun scheduleUserDataSync(workManager: WorkManager) {
-        val constraints =
-            Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-
-        val syncWorkRequest =
-            OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(constraints).build()
-
-        workManager.enqueueUniqueWork(
-            uniqueWorkName = "syncUserData",
-            existingWorkPolicy = ExistingWorkPolicy.KEEP,
-            request = syncWorkRequest,
-        )
+        SyncWorker.enqueue(workManager)
     }
 
     private fun scheduleMpvCleanup(workManager: WorkManager) {

@@ -12,9 +12,11 @@ import dev.jdtech.jellyfin.utils.Downloader
 import java.io.File
 import java.util.UUID
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jellyfin.sdk.model.api.PersonKind
@@ -113,15 +115,27 @@ constructor(
                 }
             }
             is ShowAction.MarkAsFavorite -> {
+                val previousFavorite = _state.value.show?.favorite ?: false
+                _state.update { it.copy(show = it.show?.copy(favorite = true)) }
                 viewModelScope.launch {
-                    repository.markAsFavorite(showId)
-                    loadShow(showId)
+                    runCatching { repository.markAsFavorite(showId) }
+                        .onSuccess { loadShow(showId) }
+                        .onFailure { e ->
+                            if (e is CancellationException) throw e
+                            _state.update { it.copy(show = it.show?.copy(favorite = previousFavorite)) }
+                        }
                 }
             }
             is ShowAction.UnmarkAsFavorite -> {
+                val previousFavorite = _state.value.show?.favorite ?: true
+                _state.update { it.copy(show = it.show?.copy(favorite = false)) }
                 viewModelScope.launch {
-                    repository.unmarkAsFavorite(showId)
-                    loadShow(showId)
+                    runCatching { repository.unmarkAsFavorite(showId) }
+                        .onSuccess { loadShow(showId) }
+                        .onFailure { e ->
+                            if (e is CancellationException) throw e
+                            _state.update { it.copy(show = it.show?.copy(favorite = previousFavorite)) }
+                        }
                 }
             }
             else -> Unit

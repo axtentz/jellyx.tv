@@ -80,6 +80,7 @@ fun MainScreen(
     navigateToMovie: (itemId: UUID) -> Unit,
     navigateToShow: (itemId: UUID) -> Unit,
     navigateToPlayer: (itemId: UUID, itemKind: BaseItemKind) -> Unit,
+    navigateToCollection: (itemId: UUID, itemName: String) -> Unit = { _, _ -> },
     externalSearchState: State<ExternalSearchRequest?> = remember { mutableStateOf(null) },
     onExternalSearchConsumed: () -> Unit = {},
     returnHomeNonceState: State<Long> = remember { mutableLongStateOf(0L) },
@@ -100,6 +101,7 @@ fun MainScreen(
         navigateToMovie = navigateToMovie,
         navigateToShow = navigateToShow,
         navigateToPlayer = navigateToPlayer,
+        navigateToCollection = navigateToCollection,
         externalSearchQuery = externalSearch?.query,
         externalSearchAutoPlay = externalSearch?.autoPlayFirst == true,
         externalSearchNonce = externalSearch?.nonce ?: 0L,
@@ -125,6 +127,7 @@ private fun MainScreenLayout(
     navigateToMovie: (itemId: UUID) -> Unit,
     navigateToShow: (itemId: UUID) -> Unit,
     navigateToPlayer: (itemId: UUID, itemKind: BaseItemKind) -> Unit,
+    navigateToCollection: (itemId: UUID, itemName: String) -> Unit = { _, _ -> },
     externalSearchQuery: String? = null,
     externalSearchAutoPlay: Boolean = false,
     externalSearchNonce: Long = 0L,
@@ -346,6 +349,7 @@ private fun MainScreenLayout(
                     navigateToMovie = navigateToMovie,
                     navigateToShow = navigateToShow,
                     navigateToPlayer = navigateToPlayer,
+                    navigateToCollection = navigateToCollection,
                     isLoading = { isLoading = it },
                 )
             }

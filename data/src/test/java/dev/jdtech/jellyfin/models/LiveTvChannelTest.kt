@@ -408,4 +408,16 @@ class LiveTvChannelTest {
         assertEquals("Noticiero", channel.currentProgram?.name)
         assertEquals("Cine Nocturno", channel.nextProgram?.name)
     }
+
+    @Test
+    fun `inferChannelGroup classifies Vito and VitoTVO as Ecuador`() {
+        assertEquals("🇪🇨 Ecuador", inferChannelGroup("VitoTVO"))
+        assertEquals("🇪🇨 Ecuador", inferChannelGroup("Vito"))
+        assertEquals("🇪🇨 Ecuador", inferChannelGroup("Canal Vito HD"))
+    }
+
+    @Test
+    fun `inferChannelGroup classifies Universal as Cine y Series`() {
+        assertEquals("🎬 Cine y Series", inferChannelGroup("Universal TV HD"))
+    }
 }

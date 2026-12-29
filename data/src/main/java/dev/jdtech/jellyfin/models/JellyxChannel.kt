@@ -120,7 +120,7 @@ fun inferChannelGroup(
             "telerama",
             "ecuador",
             "majestad",
-            " Vito ",
+            "vito",
             "unsion",
             "etv telerama",
         ).any { lower.contains(it) } -> "🇪🇨 Ecuador"
@@ -176,7 +176,6 @@ fun inferChannelGroup(
             "a&e",
             "comedy central",
             "distrito comedia",
-            "universal",
         ).any { lower.contains(it) } -> "🎬 Cine y Series"
 
         listOf(

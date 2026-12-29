@@ -66,4 +66,18 @@
         <item>COMMERCIAL</item>
         <item>UNKNOWN</item>
     </string-array>
+    <string-array name="auto_download_trigger_minutes_options">
+        <item>@string/auto_download_trigger_2m</item>
+        <item>@string/auto_download_trigger_3m</item>
+        <item>@string/auto_download_trigger_5m</item>
+        <item>@string/auto_download_trigger_10m</item>
+        <item>@string/auto_download_trigger_15m</item>
+    </string-array>
+    <string-array name="auto_download_trigger_minutes_values">
+        <item>2</item>
+        <item>3</item>
+        <item>5</item>
+        <item>10</item>
+        <item>15</item>
+    </string-array>
 </resources>

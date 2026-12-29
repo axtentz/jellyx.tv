@@ -107,11 +107,17 @@ interface ServerDatabaseDao {
     @Query("SELECT * FROM sources WHERE path LIKE '%.download'")
     suspend fun getPendingDownloadSources(): List<JellyxSourceDto>
 
+    @Query("SELECT * FROM sources WHERE path NOT LIKE '%.download'")
+    suspend fun getAllCompletedLocalSources(): List<JellyxSourceDto>
+
     @Query("SELECT * FROM sources WHERE downloadId = :downloadId")
     suspend fun getSourceByDownloadId(downloadId: Long): JellyxSourceDto?
 
     @Query("UPDATE sources SET path = :path WHERE id = :id")
     suspend fun setSourcePath(id: String, path: String)
+
+    @Query("UPDATE sources SET downloadedAtEpochMs = :downloadedAtEpochMs WHERE id = :id")
+    suspend fun setSourceDownloadedAt(id: String, downloadedAtEpochMs: Long)
 
     @Query("DELETE FROM sources WHERE id = :id") suspend fun deleteSource(id: String)
 
@@ -151,8 +157,15 @@ interface ServerDatabaseDao {
     @Query("DELETE FROM mediastreams WHERE sourceId = :sourceId")
     suspend fun deleteMediaStreamsBySourceId(sourceId: String)
 
-    @Query("UPDATE userdata SET played = :played WHERE userId = :userId AND itemId = :itemId")
-    suspend fun setPlayed(userId: UUID, itemId: UUID, played: Boolean)
+    @Query(
+        "UPDATE userdata SET played = :played, playedAtEpochMs = CASE WHEN :played THEN COALESCE(playedAtEpochMs, :nowMs) ELSE NULL END WHERE userId = :userId AND itemId = :itemId"
+    )
+    suspend fun setPlayed(userId: UUID, itemId: UUID, played: Boolean, nowMs: Long)
+
+    @Query(
+        "UPDATE userdata SET playedAtEpochMs = :nowMs WHERE userId = :userId AND itemId = :itemId AND played = 1 AND playedAtEpochMs IS NULL"
+    )
+    suspend fun backfillPlayedAtIfMissing(userId: UUID, itemId: UUID, nowMs: Long)
 
     @Query("UPDATE userdata SET favorite = :favorite WHERE userId = :userId AND itemId = :itemId")
     suspend fun setFavorite(userId: UUID, itemId: UUID, favorite: Boolean)
@@ -274,8 +287,13 @@ interface ServerDatabaseDao {
 
     @Transaction
     suspend fun upsertPlayed(userId: UUID, itemId: UUID, played: Boolean) {
+        upsertPlayed(userId, itemId, played, System.currentTimeMillis())
+    }
+
+    @Transaction
+    suspend fun upsertPlayed(userId: UUID, itemId: UUID, played: Boolean, nowMs: Long) {
         getUserDataOrCreateNew(itemId, userId)
-        setPlayed(userId, itemId, played)
+        setPlayed(userId, itemId, played, nowMs)
     }
 
     @Transaction

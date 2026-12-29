@@ -26,7 +26,9 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.extractor.DefaultExtractorsFactory
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.jdtech.jellyfin.download.NextEpisodeAutoDownloader
 import dev.jdtech.jellyfin.models.JellyxChannel
 import dev.jdtech.jellyfin.models.JellyxEpisode
 import dev.jdtech.jellyfin.models.JellyxItem
@@ -89,6 +91,7 @@ internal constructor(
     private val savedStateHandle: SavedStateHandle,
     testPlayer: Player?,
     private val cacheManager: JellyxCacheManager? = null,
+    private val nextEpisodeAutoDownloader: NextEpisodeAutoDownloader? = null,
 ) : ViewModel(), Player.Listener {
     @Inject
     constructor(
@@ -99,6 +102,7 @@ internal constructor(
         capabilityInspector: DeviceCapabilityInspector,
         sessionEventManager: SessionEventManager,
         cacheManager: JellyxCacheManager,
+        nextEpisodeAutoDownloader: NextEpisodeAutoDownloader,
         savedStateHandle: SavedStateHandle,
     ) : this(
         application = application,
@@ -110,6 +114,7 @@ internal constructor(
         savedStateHandle = savedStateHandle,
         testPlayer = null,
         cacheManager = cacheManager,
+        nextEpisodeAutoDownloader = nextEpisodeAutoDownloader,
     )
 
     var player: Player
@@ -127,8 +132,10 @@ internal constructor(
     private var neighborsLoadedForItemId: UUID? = null
     private val retriedSourceRefreshItemIds = mutableSetOf<UUID>()
     private val reportedMpvAoFailureItemKeys = mutableSetOf<String>()
+    private val autoDownloadTriggeredEpisodeIds = mutableSetOf<UUID>()
     private var liveReconnectJob: Job? = null
-    private var liveReconnectAttempts: Int = 0
+    private var liveBufferingWatchdogJob: Job? = null
+    internal var liveReconnectAttempts: Int = 0
     private var lastLiveEpgRefreshMs: Long = 0L
     private var isApplyingRemoteSyncCommand: Boolean = false
     private var isPlaceholderConcurrentAlert: Boolean = false
@@ -190,6 +197,7 @@ internal constructor(
         val seasonEpisodes: List<JellyxEpisode> = emptyList(),
         val isPlaybackBlockedByLimit: Boolean = false,
         val hasNextEpisode: Boolean = false,
+        val playbackSpeed: Float = 1f,
     )
 
     private var items: MutableList<PlayerItem> = mutableListOf()
@@ -247,7 +255,7 @@ internal constructor(
             val paramsBuilder =
                 trackSelector
                     .buildUponParameters()
-                    .setTunnelingEnabled(true)
+                    .setTunnelingEnabled(false)
             expandLanguagePreferences(localAudioPref)?.let {
                 paramsBuilder.setPreferredAudioLanguages(*it)
             }
@@ -317,10 +325,15 @@ internal constructor(
                 .setConnectTimeoutMs(15_000)
                 .setReadTimeoutMs(25_000)
         val upstreamFactory = DefaultDataSource.Factory(application, httpDataSourceFactory)
+        val extractorsFactory =
+            DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
         val mediaSourceFactory =
             cacheManager?.let {
-                DefaultMediaSourceFactory(it.buildCacheDataSourceFactory(upstreamFactory))
-            } ?: DefaultMediaSourceFactory(upstreamFactory)
+                DefaultMediaSourceFactory(
+                    it.buildCacheDataSourceFactory(upstreamFactory),
+                    extractorsFactory,
+                )
+            } ?: DefaultMediaSourceFactory(upstreamFactory, extractorsFactory)
         val capabilities = capabilityInspector.inspect()
         val loadControlBuilder = androidx.media3.exoplayer.DefaultLoadControl.Builder()
         when {
@@ -450,6 +463,7 @@ internal constructor(
         if (startItem.isLiveTv) {
             playbackSpeed = 1f
             activePlaybackSpeed = 1f
+            _uiState.update { it.copy(playbackSpeed = 1f) }
         } else {
             activePlaybackSpeed = playbackSpeed
         }
@@ -565,6 +579,7 @@ internal constructor(
         adjacentEpisodesJob?.cancel()
         errorRecoveryJob?.cancel()
         liveReconnectJob?.cancel()
+        cancelLiveBufferingWatchdog()
         runCatching { player.pause() }
         runCatching { player.stop() }
         runCatching { player.clearMediaItems() }
@@ -919,6 +934,7 @@ internal constructor(
         if (targetItem?.isLiveTv == true) {
             playbackSpeed = 1f
             activePlaybackSpeed = 1f
+            _uiState.update { it.copy(playbackSpeed = 1f) }
         } else {
             activePlaybackSpeed = playbackSpeed
             if (activePlaybackSpeed != 1f) {
@@ -1042,6 +1058,7 @@ internal constructor(
         bufferingWatchdogJob?.cancel()
         errorRecoveryJob?.cancel()
         liveReconnectJob?.cancel()
+        cancelLiveBufferingWatchdog()
         _uiState.update { it.copy(currentTrickplay = null) }
         playWhenReady = false
         playbackPosition = 0L
@@ -1069,13 +1086,20 @@ internal constructor(
                 val channel = state.currentChannel
                 val channelId = channel?.id ?: state.currentItemId
                 val nowDateTime = java.time.LocalDateTime.now()
-                val needsEpgRefresh =
-                    channelId != null &&
-                        (nowMs - lastLiveEpgRefreshMs >= 60_000L) &&
-                        (channel == null ||
-                            channel.currentProgram?.endDate?.let { !nowDateTime.isBefore(it) } ==
+                val hasChannel = channel != null
+                val hasCurrentProgram = channel?.currentProgram != null
+                val needsStandardEpgRefresh =
+                    (nowMs - lastLiveEpgRefreshMs >= LIVE_EPG_REFRESH_INTERVAL_MS) &&
+                        (!hasChannel ||
+                            channel?.currentProgram?.endDate?.let { !nowDateTime.isBefore(it) } ==
                                 true ||
-                            (channel.currentProgram != null && channel.nextProgram == null))
+                            (hasCurrentProgram && channel?.nextProgram == null))
+                val needsEmptyProgramEpgRefresh =
+                    hasChannel &&
+                        !hasCurrentProgram &&
+                        (nowMs - lastLiveEpgRefreshMs >= LIVE_EPG_EMPTY_REFRESH_INTERVAL_MS)
+                val needsEpgRefresh =
+                    channelId != null && (needsStandardEpgRefresh || needsEmptyProgramEpgRefresh)
                 if (needsEpgRefresh) {
                     lastLiveEpgRefreshMs = nowMs
                     val refreshed =
@@ -1118,10 +1142,19 @@ internal constructor(
                         ?: items.getOrNull(currentMediaItemIndex)
                 val safePos =
                     player.currentPosition.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
+                val safeDuration =
+                    player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                checkAndTriggerNextEpisodeAutoDownload(
+                    episodeId = itemId,
+                    positionMs = safePos,
+                    durationMs = safeDuration,
+                    inOutroSegment = false,
+                )
                 try {
                     repository.postPlaybackProgress(
                         itemId = itemId,
-                        positionTicks = safePos.times(10000),
+                        positionTicks =
+                            if (_uiState.value.isLiveTv) 0L else safePos.times(10000),
                         isPaused = !player.isPlaying,
                         playSessionId = null,
                         mediaSourceId = currentItem?.mediaSourceId?.takeIf { it.isNotBlank() },
@@ -1161,6 +1194,24 @@ internal constructor(
 
             Timber.tag("SegmentInfo").d("currentSegment: %s", currentSegment)
 
+            if (currentSegment.type == JellyxSegmentType.OUTRO) {
+                val mediaId = runCatching { player.currentMediaItem?.mediaId }.getOrNull()
+                val episodeId =
+                    mediaId?.takeIf { it.isNotEmpty() }?.let {
+                        runCatching { UUID.fromString(it) }.getOrNull()
+                    }
+                val safeDuration =
+                    player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                if (episodeId != null && milliSeconds != C.TIME_UNSET && milliSeconds >= 0L) {
+                    checkAndTriggerNextEpisodeAutoDownload(
+                        episodeId = episodeId,
+                        positionMs = milliSeconds,
+                        durationMs = safeDuration,
+                        inOutroSegment = true,
+                    )
+                }
+            }
+
             if (
                 segmentsAutoSkip &&
                     segmentsAutoSkipTypes.contains(currentSegment.type.toString()) &&
@@ -1181,6 +1232,60 @@ internal constructor(
             } else {
                 _uiState.update { it.copy(currentSegment = null) }
             }
+        }
+    }
+
+    internal fun checkAndTriggerNextEpisodeAutoDownload(
+        episodeId: UUID,
+        positionMs: Long,
+        durationMs: Long,
+        inOutroSegment: Boolean = false,
+    ) {
+        val autoDownloader = nextEpisodeAutoDownloader ?: return
+        if (!player.isPlaying) return
+        val state = _uiState.value
+        if (state.isLiveTv) return
+        val seriesId = state.currentSeriesId ?: return
+        val seasonId = state.currentSeasonId ?: return
+        if (durationMs <= 0L || positionMs < 0L) return
+        if (episodeId in autoDownloadTriggeredEpisodeIds) return
+
+        val watchedEnough =
+            positionMs >= 30_000L || (positionMs * 100L / durationMs) >= 25L
+        if (!watchedEnough) return
+
+        val triggerMinutes =
+            appPreferences
+                .getValue(appPreferences.autoDownloadTriggerMinutes)
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+                ?: 5L
+        val triggerWindowMs = triggerMinutes * 60_000L
+        val remainingMs = durationMs - positionMs
+        val shouldTrigger = remainingMs in 0L..triggerWindowMs || inOutroSegment
+        if (!shouldTrigger) return
+
+        val currentItem = items.firstOrNull { it.itemId == episodeId }
+        val seasonNumber =
+            currentItem?.parentIndexNumber
+                ?: state.seasonEpisodes.firstOrNull { it.id == episodeId }?.parentIndexNumber
+                ?: return
+        val episodeNumber =
+            currentItem?.indexNumber
+                ?: state.seasonEpisodes.firstOrNull { it.id == episodeId }?.indexNumber
+                ?: return
+
+        autoDownloadTriggeredEpisodeIds.add(episodeId)
+        viewModelScope.launch {
+            autoDownloader.onEpisodePlaybackProgress(
+                episodeId = episodeId,
+                seriesId = seriesId,
+                seasonId = seasonId,
+                currentSeasonNumber = seasonNumber,
+                currentEpisodeNumber = episodeNumber,
+                positionMs = positionMs,
+                durationMs = durationMs,
+            )
         }
     }
 
@@ -1402,6 +1507,13 @@ internal constructor(
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
         if (isBlockedByConcurrentLimit) return
+        if (!playWhenReady) {
+            cancelLiveBufferingWatchdog()
+        } else if (
+            _uiState.value.isLiveTv && player.playbackState == ExoPlayer.STATE_BUFFERING
+        ) {
+            startLiveBufferingWatchdog()
+        }
         // Report playback stopped for current item and transition to the next one
         if (
             !playWhenReady &&
@@ -1452,17 +1564,26 @@ internal constructor(
         when (state) {
             ExoPlayer.STATE_IDLE -> {
                 stateString = "ExoPlayer.STATE_IDLE      -"
+                cancelLiveBufferingWatchdog()
             }
             ExoPlayer.STATE_BUFFERING -> {
                 stateString = "ExoPlayer.STATE_BUFFERING -"
+                if (_uiState.value.isLiveTv && player.playWhenReady && !isBlockedByConcurrentLimit) {
+                    startLiveBufferingWatchdog()
+                } else {
+                    cancelLiveBufferingWatchdog()
+                }
             }
             ExoPlayer.STATE_READY -> {
                 stateString = "ExoPlayer.STATE_READY     -"
                 if (isBlockedByConcurrentLimit) return
                 val isInitialReady = !_uiState.value.fileLoaded
                 bufferingWatchdogJob?.cancel()
+                cancelLiveBufferingWatchdog()
                 liveReconnectJob?.cancel()
-                liveReconnectAttempts = 0
+                if (player.isPlaying) {
+                    liveReconnectAttempts = 0
+                }
                 _uiState.update { it.copy(fileLoaded = true, isReconnectingLive = false) }
                 if (isInitialReady) {
                     Timber.i(
@@ -1480,15 +1601,9 @@ internal constructor(
             ExoPlayer.STATE_ENDED -> {
                 stateString = "ExoPlayer.STATE_ENDED     -"
                 if (isBlockedByConcurrentLimit) return
+                cancelLiveBufferingWatchdog()
                 if (_uiState.value.isLiveTv) {
-                    if (liveReconnectAttempts < 1) {
-                        liveReconnectAttempts++
-                        Timber.w("Live TV stream reported STATE_ENDED; attempting auto-reconnect")
-                        reconnectCurrentChannel()
-                    } else {
-                        Timber.w("Live TV stream reported STATE_ENDED after reconnect limit")
-                        _uiState.update { it.copy(isReconnectingLive = false) }
-                    }
+                    attemptLiveAutoReconnect("stream reported STATE_ENDED")
                 } else {
                     val mediaId = player.currentMediaItem?.mediaId
                     val itemUuid =
@@ -1627,15 +1742,11 @@ internal constructor(
                 }
             }
         }
-        if (_uiState.value.isLiveTv && liveReconnectAttempts < 1) {
-            liveReconnectAttempts++
-            Timber.w(
-                "Live TV playback error (%s); auto-reconnect attempt %d/1",
-                error.errorCodeName,
-                liveReconnectAttempts,
-            )
-            reconnectCurrentChannel(delayMs = 800L)
-            return
+        cancelLiveBufferingWatchdog()
+        if (_uiState.value.isLiveTv && !isBlockedByConcurrentLimit) {
+            if (attemptLiveAutoReconnect("playback error (${error.errorCodeName})")) {
+                return
+            }
         }
 
         val currentMediaId =
@@ -1659,6 +1770,19 @@ internal constructor(
                 ),
             throwable = error,
         )
+
+        if (error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE) {
+            val targetItem = items.firstOrNull { it.itemId == currentMediaId }
+            val resumePos = resolveResumePositionMs(player, targetItem)
+            DebugTelemetry.reportSeekAnomaly(
+                playback = buildTelemetryPlaybackContext(errorItem),
+                domain = errorDomain,
+                requestedMs = resumePos,
+                actualMs = player.currentPosition.coerceAtLeast(0L),
+                isSeekable = player.isCurrentMediaItemSeekable,
+                reason = error.errorCodeName,
+            )
+        }
 
         val isRecoverableHttpOrNetworkError =
             error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
@@ -1903,6 +2027,7 @@ internal constructor(
         super.onCleared()
         Timber.d("Clearing Player ViewModel")
         adjacentEpisodesJob?.cancel()
+        cancelLiveBufferingWatchdog()
         sessionEventManager.setPlayerForeground(false)
         val pendingPlayers =
             synchronized(supersededPlayersPendingRelease) {
@@ -2409,11 +2534,10 @@ internal constructor(
 
     private fun syncExoTunnelingForSpeedAndPip(speed: Float, inPip: Boolean) {
         if (isUsingTestPlayer || player !is ExoPlayer) return
-        val shouldEnableTunneling = speed == 1f && !inPip
         val currentParams = trackSelector.parameters
-        if (currentParams.tunnelingEnabled != shouldEnableTunneling) {
+        if (currentParams.tunnelingEnabled) {
             trackSelector.setParameters(
-                currentParams.buildUpon().setTunnelingEnabled(shouldEnableTunneling)
+                currentParams.buildUpon().setTunnelingEnabled(false)
             )
         }
     }
@@ -2432,6 +2556,7 @@ internal constructor(
     fun selectSpeed(speed: Float) {
         playbackSpeed = speed
         activePlaybackSpeed = speed
+        _uiState.update { it.copy(playbackSpeed = speed) }
         syncExoTunnelingForSpeedAndPip(speed, isInPictureInPictureMode)
         player.setPlaybackSpeed(speed)
     }
@@ -2639,6 +2764,8 @@ internal constructor(
     fun switchToEpisode(episodeId: UUID) {
         if (isBlockedByConcurrentLimit) return
         liveReconnectJob?.cancel()
+        cancelLiveBufferingWatchdog()
+        liveReconnectAttempts = 0
         playbackPosition = 0L
         currentMediaItemIndex = 0
         savedStateHandle["position"] = 0L
@@ -2659,6 +2786,7 @@ internal constructor(
     fun switchToChannel(channelId: UUID): Boolean {
         if (isBlockedByConcurrentLimit) return false
         liveReconnectJob?.cancel()
+        cancelLiveBufferingWatchdog()
         liveReconnectAttempts = 0
         playbackPosition = 0L
         currentMediaItemIndex = 0
@@ -2677,10 +2805,68 @@ internal constructor(
         return true
     }
 
-    fun reconnectCurrentChannel(delayMs: Long = 800L) {
+    private fun liveReconnectDelayForAttempt(attemptNumber: Int): Long {
+        val index = (attemptNumber - 1).coerceIn(0, LIVE_RECONNECT_BACKOFF_MS.lastIndex)
+        return LIVE_RECONNECT_BACKOFF_MS[index]
+    }
+
+    private fun attemptLiveAutoReconnect(reason: String): Boolean {
+        if (!_uiState.value.isLiveTv || isBlockedByConcurrentLimit) return false
+        if (liveReconnectAttempts >= LIVE_RECONNECT_MAX_ATTEMPTS) {
+            Timber.w(
+                "Live TV %s after reconnect limit (%d/%d)",
+                reason,
+                liveReconnectAttempts,
+                LIVE_RECONNECT_MAX_ATTEMPTS,
+            )
+            _uiState.update { it.copy(isReconnectingLive = false) }
+            return false
+        }
+        liveReconnectAttempts++
+        val delayMs = liveReconnectDelayForAttempt(liveReconnectAttempts)
+        Timber.w(
+            "Live TV %s; auto-reconnect attempt %d/%d in %dms",
+            reason,
+            liveReconnectAttempts,
+            LIVE_RECONNECT_MAX_ATTEMPTS,
+            delayMs,
+        )
+        reconnectCurrentChannel(delayMs = delayMs, resetAttempts = false)
+        return true
+    }
+
+    private fun startLiveBufferingWatchdog() {
+        liveBufferingWatchdogJob?.cancel()
+        if (!_uiState.value.isLiveTv || isBlockedByConcurrentLimit || !player.playWhenReady) return
+        liveBufferingWatchdogJob =
+            viewModelScope.launch {
+                delay(LIVE_BUFFERING_WATCHDOG_MS)
+                if (
+                    _uiState.value.isLiveTv &&
+                        !isBlockedByConcurrentLimit &&
+                        player.playbackState == ExoPlayer.STATE_BUFFERING &&
+                        player.playWhenReady
+                ) {
+                    attemptLiveAutoReconnect(
+                        "buffering stall watchdog (${LIVE_BUFFERING_WATCHDOG_MS}ms)"
+                    )
+                }
+            }
+    }
+
+    private fun cancelLiveBufferingWatchdog() {
+        liveBufferingWatchdogJob?.cancel()
+        liveBufferingWatchdogJob = null
+    }
+
+    fun reconnectCurrentChannel(delayMs: Long = 800L, resetAttempts: Boolean = true) {
         if (isBlockedByConcurrentLimit) return
         val channelId = _uiState.value.currentChannel?.id ?: _uiState.value.currentItemId ?: return
         liveReconnectJob?.cancel()
+        cancelLiveBufferingWatchdog()
+        if (resetAttempts) {
+            liveReconnectAttempts = 0
+        }
         playbackPosition = 0L
         currentMediaItemIndex = 0
         savedStateHandle["position"] = 0L
@@ -2707,6 +2893,18 @@ internal constructor(
                 player.stop()
             }
             return
+        }
+        if (
+            isPlaying &&
+                !isBlockedByConcurrentLimit &&
+                player.playbackState == ExoPlayer.STATE_READY
+        ) {
+            cancelLiveBufferingWatchdog()
+            liveReconnectJob?.cancel()
+            liveReconnectAttempts = 0
+            if (_uiState.value.isReconnectingLive) {
+                _uiState.update { it.copy(isReconnectingLive = false) }
+            }
         }
         eventsChannel.trySend(PlayerEvents.IsPlayingChanged(isPlaying))
     }
@@ -2889,6 +3087,16 @@ internal constructor(
             appendLine(framesLine)
             append("• Buffer en RAM/Caché: ${String.format("%.1f s", bufferAheadSec)}")
         }
+    }
+
+    companion object {
+        const val NEXT_EPISODE_COUNTDOWN_SECONDS = 10
+        const val NEXT_EPISODE_FALLBACK_WINDOW_MS = 10_000L
+        const val LIVE_RECONNECT_MAX_ATTEMPTS = 3
+        val LIVE_RECONNECT_BACKOFF_MS = longArrayOf(1_000L, 2_500L, 5_000L)
+        const val LIVE_BUFFERING_WATCHDOG_MS = 15_000L
+        const val LIVE_EPG_REFRESH_INTERVAL_MS = 60_000L
+        const val LIVE_EPG_EMPTY_REFRESH_INTERVAL_MS = 300_000L
     }
 }
 

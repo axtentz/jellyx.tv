@@ -7,6 +7,7 @@ import dev.jdtech.jellyfin.models.JellyxEpisode
 import dev.jdtech.jellyfin.models.JellyxImages
 import dev.jdtech.jellyfin.models.JellyxMediaStream
 import dev.jdtech.jellyfin.models.JellyxMovie
+import dev.jdtech.jellyfin.models.JellyxSeason
 import dev.jdtech.jellyfin.models.JellyxSource
 import dev.jdtech.jellyfin.models.JellyxSourceType
 import dev.jdtech.jellyfin.repository.JellyfinRepository
@@ -142,32 +143,58 @@ class PlaylistManagerTest {
         index: Int,
         seriesId: UUID,
         seasonId: UUID,
+        parentIndexNumber: Int = 1,
+        missing: Boolean = false,
+        playbackPositionTicks: Long = 0L,
     ): JellyxEpisode {
         return JellyxEpisode(
             id = id,
-            name = "Episode $index",
+            name = "S${parentIndexNumber}E$index",
             originalTitle = null,
             overview = "",
             indexNumber = index,
             indexNumberEnd = null,
-            parentIndexNumber = 1,
+            parentIndexNumber = parentIndexNumber,
             sources = emptyList(),
             played = false,
             favorite = false,
             canPlay = true,
             canDownload = true,
             runtimeTicks = 0L,
-            playbackPositionTicks = 0L,
+            playbackPositionTicks = playbackPositionTicks,
             premiereDate = null,
             seriesId = seriesId,
             seriesName = "Vision Quest",
             seasonId = seasonId,
-            seasonName = "Season 1",
+            seasonName = "Season $parentIndexNumber",
             communityRating = null,
             people = emptyList(),
             images = JellyxImages(),
             chapters = emptyList(),
             trickplayInfo = null,
+            missing = missing,
+        )
+    }
+
+    private fun buildSeason(id: UUID, seriesId: UUID, indexNumber: Int): JellyxSeason {
+        return JellyxSeason(
+            id = id,
+            name = if (indexNumber == 0) "Specials" else "Season $indexNumber",
+            seriesId = seriesId,
+            seriesName = "Vision Quest",
+            originalTitle = null,
+            overview = "",
+            played = false,
+            unplayedItemCount = null,
+            indexNumber = indexNumber,
+            sources = emptyList(),
+            episodes = emptyList(),
+            favorite = false,
+            canPlay = true,
+            canDownload = true,
+            runtimeTicks = 0L,
+            playbackPositionTicks = 0L,
+            images = JellyxImages(),
         )
     }
 
@@ -470,5 +497,162 @@ class PlaylistManagerTest {
             )
             assertTrue(playerItem.hasAssSubtitles)
         }
+
+    @Test
+    fun `getNextPlayerItem rolls over from S01E10 to S02E01 skipping S00 specials`() = runTest {
+        val seriesId = UUID.randomUUID()
+        val s0Id = UUID.randomUUID()
+        val s1Id = UUID.randomUUID()
+        val s2Id = UUID.randomUUID()
+        val s01e10 = buildEpisode(UUID.randomUUID(), 10, seriesId, s1Id, parentIndexNumber = 1)
+        val s02e01 =
+            buildEpisode(
+                UUID.randomUUID(),
+                1,
+                seriesId,
+                s2Id,
+                parentIndexNumber = 2,
+                playbackPositionTicks = 99_000_000L,
+            )
+        val s02e02 = buildEpisode(UUID.randomUUID(), 2, seriesId, s2Id, parentIndexNumber = 2)
+
+        listOf(s01e10, s02e01, s02e02).forEach { ep ->
+            val src = buildLiveSource(ep.id).copy(path = "https://jellyx.test/${ep.id}.mkv")
+            coEvery { repository.getMediaSources(ep.id, true) } returns listOf(src)
+            coEvery { smartSourceSelector.selectSource(listOf(src), any()) } returns src
+        }
+        coEvery { repository.getEpisode(s01e10.id) } returns s01e10
+        coEvery {
+            repository.getEpisodes(seriesId = seriesId, seasonId = s1Id, fields = any(), offline = false)
+        } returns listOf(s01e10)
+        coEvery { repository.getSeasons(seriesId, offline = false) } returns
+            listOf(
+                buildSeason(s0Id, seriesId, indexNumber = 0),
+                buildSeason(s1Id, seriesId, indexNumber = 1),
+                buildSeason(s2Id, seriesId, indexNumber = 2),
+            )
+        coEvery {
+            repository.getEpisodes(seriesId = seriesId, seasonId = s2Id, fields = any(), offline = false)
+        } returns listOf(s02e01, s02e02)
+
+        val initial = playlistManager.getInitialItem(s01e10.id, BaseItemKind.EPISODE)
+        assertEquals(s01e10.id, initial?.itemId)
+
+        val next = playlistManager.getNextPlayerItem()
+        assertNotNull(next)
+        assertEquals(s02e01.id, next?.itemId)
+        assertEquals(2, next?.parentIndexNumber)
+        assertEquals(1, next?.indexNumber)
+        assertEquals(0L, next?.playbackPosition)
+        coVerify(exactly = 1) { repository.getSeasons(seriesId, offline = false) }
+        coVerify(exactly = 0) {
+            repository.getEpisodes(seriesId = seriesId, seasonId = s0Id, fields = any(), offline = any())
+        }
+        // Calling again before advancing must not duplicate S02E01
+        assertNull(playlistManager.getNextPlayerItem())
+    }
+
+    @Test
+    fun `getNextPlayerItem skips empty next season and rolls over to S03E01`() = runTest {
+        val seriesId = UUID.randomUUID()
+        val s1Id = UUID.randomUUID()
+        val s2Id = UUID.randomUUID()
+        val s3Id = UUID.randomUUID()
+        val s01e10 = buildEpisode(UUID.randomUUID(), 10, seriesId, s1Id, parentIndexNumber = 1)
+        val s02e01Missing =
+            buildEpisode(UUID.randomUUID(), 1, seriesId, s2Id, parentIndexNumber = 2, missing = true)
+        val s03e01 = buildEpisode(UUID.randomUUID(), 1, seriesId, s3Id, parentIndexNumber = 3)
+
+        listOf(s01e10, s03e01).forEach { ep ->
+            val src = buildLiveSource(ep.id).copy(path = "https://jellyx.test/${ep.id}.mkv")
+            coEvery { repository.getMediaSources(ep.id, true) } returns listOf(src)
+            coEvery { smartSourceSelector.selectSource(listOf(src), any()) } returns src
+        }
+        coEvery { repository.getEpisode(s01e10.id) } returns s01e10
+        coEvery {
+            repository.getEpisodes(seriesId = seriesId, seasonId = s1Id, fields = any(), offline = false)
+        } returns listOf(s01e10)
+        coEvery { repository.getSeasons(seriesId, offline = false) } returns
+            listOf(
+                buildSeason(s1Id, seriesId, indexNumber = 1),
+                buildSeason(s2Id, seriesId, indexNumber = 2),
+                buildSeason(s3Id, seriesId, indexNumber = 3),
+            )
+        coEvery {
+            repository.getEpisodes(seriesId = seriesId, seasonId = s2Id, fields = any(), offline = false)
+        } returns listOf(s02e01Missing)
+        coEvery {
+            repository.getEpisodes(seriesId = seriesId, seasonId = s3Id, fields = any(), offline = false)
+        } returns listOf(s03e01)
+
+        playlistManager.getInitialItem(s01e10.id, BaseItemKind.EPISODE)
+        val next = playlistManager.getNextPlayerItem()
+        assertEquals(s03e01.id, next?.itemId)
+        assertEquals(3, next?.parentIndexNumber)
+        assertEquals(1, next?.indexNumber)
+    }
+
+    @Test
+    fun `getNextPlayerItem returns null at end of last season`() = runTest {
+        val seriesId = UUID.randomUUID()
+        val s0Id = UUID.randomUUID()
+        val s2Id = UUID.randomUUID()
+        val s02e08 = buildEpisode(UUID.randomUUID(), 8, seriesId, s2Id, parentIndexNumber = 2)
+        val src = buildLiveSource(s02e08.id).copy(path = "https://jellyx.test/${s02e08.id}.mkv")
+
+        coEvery { repository.getEpisode(s02e08.id) } returns s02e08
+        coEvery {
+            repository.getEpisodes(seriesId = seriesId, seasonId = s2Id, fields = any(), offline = false)
+        } returns listOf(s02e08)
+        coEvery { repository.getSeasons(seriesId, offline = false) } returns
+            listOf(
+                buildSeason(s0Id, seriesId, indexNumber = 0),
+                buildSeason(s2Id, seriesId, indexNumber = 2),
+            )
+        coEvery { repository.getMediaSources(s02e08.id, true) } returns listOf(src)
+        coEvery { smartSourceSelector.selectSource(listOf(src), any()) } returns src
+
+        playlistManager.getInitialItem(s02e08.id, BaseItemKind.EPISODE)
+        assertNull(playlistManager.getNextPlayerItem())
+    }
+
+    @Test
+    fun `getNextPlayerItem offline rolls over to next season local episodes`() = runTest {
+        val seriesId = UUID.randomUUID()
+        val s1Id = UUID.randomUUID()
+        val s2Id = UUID.randomUUID()
+        val ep1File = tempFolder.newFile("s1e10.jellyx").apply { writeText("v1") }
+        val ep2File = tempFolder.newFile("s2e01.jellyx").apply { writeText("v2") }
+        val s01e10 = buildEpisode(UUID.randomUUID(), 10, seriesId, s1Id, parentIndexNumber = 1)
+        val s02e01 = buildEpisode(UUID.randomUUID(), 1, seriesId, s2Id, parentIndexNumber = 2)
+
+        val src1 =
+            JellyxSource("l1", "Offline", JellyxSourceType.LOCAL, ep1File.absolutePath, ep1File.length(), emptyList())
+        val src2 =
+            JellyxSource("l2", "Offline", JellyxSourceType.LOCAL, ep2File.absolutePath, ep2File.length(), emptyList())
+
+        coEvery { repository.getLocalEpisode(s01e10.id) } returns s01e10
+        coEvery { repository.getLocalSeasonEpisodes(s1Id) } returns listOf(s01e10)
+        coEvery { repository.getLocalMediaSources(s01e10.id) } returns listOf(src1)
+        coEvery { smartSourceSelector.selectSource(listOf(src1), null) } returns src1
+
+        coEvery { repository.getSeasons(seriesId, offline = true) } returns
+            listOf(
+                buildSeason(s1Id, seriesId, indexNumber = 1),
+                buildSeason(s2Id, seriesId, indexNumber = 2),
+            )
+        coEvery { repository.getLocalSeasonEpisodes(s2Id) } returns listOf(s02e01)
+        coEvery { repository.getLocalMediaSources(s02e01.id) } returns listOf(src2)
+        coEvery { smartSourceSelector.selectSource(listOf(src2), null) } returns src2
+
+        playlistManager.getInitialItem(s01e10.id, BaseItemKind.EPISODE)
+        val next = playlistManager.getNextPlayerItem()
+
+        assertNotNull(next)
+        assertEquals(s02e01.id, next?.itemId)
+        assertEquals("file://${ep2File.absolutePath}", next?.mediaSourceUri)
+        coVerify(exactly = 1) { repository.getSeasons(seriesId, offline = true) }
+        coVerify(exactly = 0) { repository.getSeasons(seriesId, offline = false) }
+    }
 }
 

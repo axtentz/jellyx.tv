@@ -54,13 +54,17 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button as ComposeButton
 import androidx.compose.material3.Icon as ComposeIcon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text as ComposeText
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -102,6 +106,7 @@ import dev.jdtech.jellyfin.film.presentation.livetv.formatNextProgramLabel
 import dev.jdtech.jellyfin.models.JellyxChannel
 import dev.jdtech.jellyfin.models.JellyxEpisode
 import dev.jdtech.jellyfin.models.JellyxItem
+import dev.jdtech.jellyfin.models.JellyxSegmentType
 import dev.jdtech.jellyfin.models.JellyxShow
 import dev.jdtech.jellyfin.player.local.R as PlayerLocalR
 import dev.jdtech.jellyfin.player.local.mpv.MPVPlayer
@@ -110,6 +115,7 @@ import dev.jdtech.jellyfin.player.local.presentation.PlayerViewModel
 import dev.jdtech.jellyfin.presentation.player.SpeedSelectionDialogFragment
 import dev.jdtech.jellyfin.presentation.player.TrackSelectionDialogFragment
 import dev.jdtech.jellyfin.presentation.theme.JellyxTheme
+import dev.jdtech.jellyfin.repository.SyncPlayGroupInfo
 import dev.jdtech.jellyfin.settings.domain.AppPreferences
 import dev.jdtech.jellyfin.utils.PipParamsHelper
 import dev.jdtech.jellyfin.utils.PlayerGestureHelper
@@ -122,6 +128,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import javax.inject.Inject
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import timber.log.Timber
@@ -144,6 +151,11 @@ class PlayerActivity : BasePlayerActivity() {
     private val isControllerVisibleState = mutableStateOf(false)
     private val showLiveChannelDrawerState = mutableStateOf(false)
     private val showEpisodesDrawerState = mutableStateOf(false)
+    private val showWatchPartyDialogState = mutableStateOf(false)
+    private val nextEpisodeCountdownSecondsState = mutableStateOf<Int?>(null)
+    private var nextEpisodeCountdownKey: String? = null
+    private val cancelledNextEpisodeKeys = mutableSetOf<String>()
+    private var nextEpisodeCountdownJob: Job? = null
     private val isInPipState = mutableStateOf(false)
     private val isBufferingState = mutableStateOf(true)
     private val playerUiListener =
@@ -351,6 +363,7 @@ class PlayerActivity : BasePlayerActivity() {
                                 LiveTvChannelDrawer(
                                     channels = state.liveChannels,
                                     currentChannelId = state.currentChannel?.id,
+                                    epgNowEpochSec = state.epgNowEpochSec,
                                     timeFormatter = timeFormatter,
                                     onSelectChannel = { channelId ->
                                         viewModel.switchToChannel(channelId)
@@ -381,6 +394,74 @@ class PlayerActivity : BasePlayerActivity() {
                                         viewModel.switchToEpisode(episodeId)
                                     },
                                     onDismiss = { showEpisodesDrawerState.value = false },
+                                )
+                            }
+
+                            // 6. Next Episode 10s Auto-Countdown Pill
+                            val countdownSeconds = nextEpisodeCountdownSecondsState.value
+                            AnimatedVisibility(
+                                visible =
+                                    countdownSeconds != null &&
+                                        !inPip &&
+                                        !state.playbackEnded &&
+                                        !state.isLiveTv &&
+                                        !isControlsLocked,
+                                modifier =
+                                    Modifier.align(Alignment.BottomEnd)
+                                        .padding(end = 24.dp, bottom = 68.dp),
+                                enter = fadeIn(),
+                                exit = fadeOut(),
+                            ) {
+                                Row(
+                                    modifier =
+                                        Modifier.clip(RoundedCornerShape(24.dp))
+                                            .background(ComposeColor(0xD90B111E))
+                                            .border(
+                                                1.dp,
+                                                ComposeColor.White.copy(alpha = 0.25f),
+                                                RoundedCornerShape(24.dp),
+                                            )
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    ComposeButton(
+                                        onClick = {
+                                            stopNextEpisodeCountdown()
+                                            viewModel.player.seekToNextMediaItem()
+                                        }
+                                    ) {
+                                        ComposeText(
+                                            text =
+                                                "${getString(PlayerLocalR.string.player_controls_next_episode)} (${countdownSeconds ?: 0}s)"
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            cancelNextEpisodeCountdown(nextEpisodeCountdownKey)
+                                            updateSkipSegmentButton()
+                                        }
+                                    ) {
+                                        ComposeText(
+                                            text = "Cancelar",
+                                            color = ComposeColor.White,
+                                        )
+                                    }
+                                }
+                            }
+
+                            // 7. Watch Party (SyncPlay) Dialog
+                            if (showWatchPartyDialogState.value && !inPip) {
+                                WatchPartyDialog(
+                                    groups = state.syncPlayGroups,
+                                    activeGroupName = state.activeSyncPlayGroupName,
+                                    onCreateGroup = { groupName ->
+                                        viewModel.createSyncPlayGroup(groupName)
+                                    },
+                                    onJoinGroup = { group -> viewModel.joinSyncPlayGroup(group) },
+                                    onLeaveGroup = { viewModel.leaveSyncPlayGroup() },
+                                    onRefresh = { viewModel.refreshSyncPlayGroups() },
+                                    onDismiss = { showWatchPartyDialogState.value = false },
                                 )
                             }
                         }
@@ -537,6 +618,10 @@ class PlayerActivity : BasePlayerActivity() {
         val exoRew = binding.playerView.findViewById<ImageButton>(R.id.exo_rew)
         val exoFfwd = binding.playerView.findViewById<ImageButton>(R.id.exo_ffwd)
         val exoNext = binding.playerView.findViewById<ImageButton>(R.id.exo_next)
+        val livePrevChannelButton =
+            binding.playerView.findViewById<View>(R.id.btn_live_prev_channel)
+        val liveNextChannelButton =
+            binding.playerView.findViewById<View>(R.id.btn_live_next_channel)
 
         val audioButton = binding.playerView.findViewById<ImageButton>(R.id.btn_audio_track)
         val subtitleButton = binding.playerView.findViewById<ImageButton>(R.id.btn_subtitle)
@@ -643,16 +728,25 @@ class PlayerActivity : BasePlayerActivity() {
         val spaceLiveReconnect = binding.playerView.findViewById<Space>(R.id.space_live_reconnect)
         val episodesButton = binding.playerView.findViewById<ImageButton>(R.id.btn_episodes)
         val spaceEpisodes = binding.playerView.findViewById<Space>(R.id.space_episodes)
+        val watchPartyButton = binding.playerView.findViewById<ImageButton>(R.id.btn_watch_party)
+        val spaceWatchParty = binding.playerView.findViewById<Space>(R.id.space_watch_party)
 
         liveChannelsButton.setOnClickListener {
             binding.playerView.hideController()
             showLiveChannelDrawerState.value = true
         }
+        livePrevChannelButton.setOnClickListener { viewModel.switchChannel(-1) }
+        liveNextChannelButton.setOnClickListener { viewModel.switchChannel(+1) }
         liveFavoriteButton.setOnClickListener { viewModel.toggleCurrentItemFavorite() }
         liveReconnectButton.setOnClickListener { viewModel.reconnectCurrentChannel(delayMs = 0L) }
         episodesButton.setOnClickListener {
             binding.playerView.hideController()
             showEpisodesDrawerState.value = true
+        }
+        watchPartyButton.setOnClickListener {
+            binding.playerView.hideController()
+            viewModel.refreshSyncPlayGroups()
+            showWatchPartyDialogState.value = true
         }
 
         infoButton.setOnClickListener {
@@ -686,14 +780,23 @@ class PlayerActivity : BasePlayerActivity() {
                             playerControlView.setShowRewindButton(!isLiveTv)
                             playerControlView.setShowFastForwardButton(!isLiveTv)
 
+                            val isBlocked =
+                                isPlaybackBlockedByLimit ||
+                                    concurrentSessionAlert?.isConcurrentStreamBlock == true
+
                             exoPrev.isVisible = !isLiveTv
                             exoRew.isVisible = !isLiveTv
+                            exoRew.isEnabled = !isLiveTv && !isBlocked
                             exoFfwd.isVisible = !isLiveTv
+                            exoFfwd.isEnabled = !isLiveTv && !isBlocked
                             exoNext.isVisible = !isLiveTv
+                            livePrevChannelButton.isVisible = isLiveTv && !isBlocked
+                            liveNextChannelButton.isVisible = isLiveTv && !isBlocked
                             speedButton.isVisible = !isLiveTv
                             spaceSpeed.isVisible = !isLiveTv
                             vodTimeRow.isVisible = !isLiveTv
                             timeBar.isVisible = !isLiveTv
+                            timeBar.isEnabled = !isLiveTv && !isBlocked
                             liveCacheBarContainer.isVisible = isLiveTv
                             if (isLiveTv) {
                                 updateUnifiedLiveEpgHud(
@@ -704,13 +807,17 @@ class PlayerActivity : BasePlayerActivity() {
 
                             liveChannelsButton.isVisible = isLiveTv
                             spaceLiveChannels.isVisible = isLiveTv
-                            liveFavoriteButton.isVisible = isLiveTv
-                            spaceLiveFavorite.isVisible = isLiveTv
+                            val showFavoriteButton = currentItemId != null && !isBlocked
+                            liveFavoriteButton.isVisible = showFavoriteButton
+                            spaceLiveFavorite.isVisible = showFavoriteButton
                             liveReconnectButton.isVisible = isLiveTv
                             spaceLiveReconnect.isVisible = isLiveTv
                             val showEpisodesButton = !isLiveTv && seasonEpisodes.isNotEmpty()
                             episodesButton.isVisible = showEpisodesButton
                             spaceEpisodes.isVisible = showEpisodesButton
+                            val showWatchPartyButton = !isLiveTv && !isBlocked
+                            watchPartyButton.isVisible = showWatchPartyButton
+                            spaceWatchParty.isVisible = showWatchPartyButton
                             liveFavoriteButton.setImageResource(
                                 if (isCurrentItemFavorite) CoreR.drawable.ic_heart_filled
                                 else CoreR.drawable.ic_heart
@@ -738,15 +845,14 @@ class PlayerActivity : BasePlayerActivity() {
                             }
 
                             // File Loaded
-                            val isBlocked =
-                                isPlaybackBlockedByLimit ||
-                                    concurrentSessionAlert?.isConcurrentStreamBlock == true
                             if (isBlocked) {
                                 releaseMediaSession()
                                 binding.playerView.useController = false
                                 binding.playerView.hideController()
                                 showLiveChannelDrawerState.value = false
                                 showEpisodesDrawerState.value = false
+                                showWatchPartyDialogState.value = false
+                                stopNextEpisodeCountdown()
                                 skipSegmentButton.isVisible = false
                                 audioButton.isEnabled = false
                                 audioButton.imageAlpha = 75
@@ -958,6 +1064,9 @@ class PlayerActivity : BasePlayerActivity() {
         setIntent(intent)
         showLiveChannelDrawerState.value = false
         showEpisodesDrawerState.value = false
+        showWatchPartyDialogState.value = false
+        stopNextEpisodeCountdown()
+        cancelledNextEpisodeKeys.clear()
 
         val rawItemId = intent.extras?.getString("itemId") ?: return
         val itemId = runCatching { UUID.fromString(rawItemId) }.getOrNull() ?: return
@@ -989,6 +1098,7 @@ class PlayerActivity : BasePlayerActivity() {
     }
 
     override fun onDestroy() {
+        stopNextEpisodeCountdown()
         if (::binding.isInitialized) {
             binding.playerView.player?.removeListener(playerUiListener)
         }
@@ -1006,17 +1116,74 @@ class PlayerActivity : BasePlayerActivity() {
         finish()
     }
 
+    private fun stopNextEpisodeCountdown() {
+        nextEpisodeCountdownJob?.cancel()
+        nextEpisodeCountdownJob = null
+        nextEpisodeCountdownKey = null
+        nextEpisodeCountdownSecondsState.value = null
+    }
+
+    private fun cancelNextEpisodeCountdown(key: String?) {
+        stopNextEpisodeCountdown()
+        if (key != null) {
+            cancelledNextEpisodeKeys.add(key)
+        }
+    }
+
+    private fun startNextEpisodeCountdownIfNeeded(key: String) {
+        if (key in cancelledNextEpisodeKeys) return
+        if (nextEpisodeCountdownKey == key && nextEpisodeCountdownJob?.isActive == true) return
+        stopNextEpisodeCountdown()
+        nextEpisodeCountdownKey = key
+        nextEpisodeCountdownJob =
+            lifecycleScope.launch {
+                for (seconds in PlayerViewModel.NEXT_EPISODE_COUNTDOWN_SECONDS downTo 1) {
+                    val currentState = viewModel.uiState.value
+                    if (
+                        isInPictureInPictureMode ||
+                            currentState.playbackEnded ||
+                            isControlsLocked ||
+                            currentState.isLiveTv ||
+                            currentState.isPlaybackBlockedByLimit
+                    ) {
+                        stopNextEpisodeCountdown()
+                        return@launch
+                    }
+                    nextEpisodeCountdownSecondsState.value = seconds
+                    delay(1000L)
+                }
+                stopNextEpisodeCountdown()
+                if (!viewModel.uiState.value.playbackEnded && !isFinishing && !isDestroyed) {
+                    viewModel.player.seekToNextMediaItem()
+                }
+            }
+    }
+
     private fun updateSkipSegmentButton() {
         if (!::skipSegmentButton.isInitialized) return
         val state = viewModel.uiState.value
         val canShow = !isInPictureInPictureMode && !state.playbackEnded && !isControlsLocked
         if (!canShow) {
+            stopNextEpisodeCountdown()
             skipSegmentButton.isVisible = false
             return
         }
 
+        val player = viewModel.player
+        val hasNext = !state.isLiveTv && (player.hasNextMediaItem() || state.hasNextEpisode)
+
         val segment = state.currentSegment
         if (segment != null) {
+            if (segment.type == JellyxSegmentType.OUTRO && hasNext) {
+                val outroKey = "outro_${state.currentItemId}_${segment.startTicks}"
+                if (outroKey !in cancelledNextEpisodeKeys) {
+                    skipSegmentButton.isVisible = false
+                    startNextEpisodeCountdownIfNeeded(outroKey)
+                    return
+                }
+            } else {
+                stopNextEpisodeCountdown()
+            }
             skipSegmentButton.text = getString(state.currentSkipButtonStringRes)
             skipSegmentButton.isVisible = true
             skipSegmentButton.setOnClickListener {
@@ -1026,7 +1193,6 @@ class PlayerActivity : BasePlayerActivity() {
             return
         }
 
-        val player = viewModel.player
         val durationMs = player.duration
         val positionMs = player.currentPosition
         val remainingMs =
@@ -1036,21 +1202,25 @@ class PlayerActivity : BasePlayerActivity() {
                 0L
             }
         val showFallbackNextEpisode =
-            !state.isLiveTv &&
-                (player.hasNextMediaItem() || state.hasNextEpisode) &&
+            hasNext &&
                 durationMs > 0L &&
-                remainingMs in 1L..30_000L
+                remainingMs in 1L..PlayerViewModel.NEXT_EPISODE_FALLBACK_WINDOW_MS
 
         if (showFallbackNextEpisode) {
-            val remainingSeconds = (remainingMs / 1000L).toInt()
-            skipSegmentButton.text =
-                "${getString(PlayerLocalR.string.player_controls_next_episode)} (${remainingSeconds}s)"
-            skipSegmentButton.isVisible = true
-            skipSegmentButton.setOnClickListener {
-                player.seekToNextMediaItem()
+            val fallbackKey = "fallback_${state.currentItemId}"
+            if (fallbackKey !in cancelledNextEpisodeKeys) {
                 skipSegmentButton.isVisible = false
+                startNextEpisodeCountdownIfNeeded(fallbackKey)
+            } else {
+                skipSegmentButton.text = getString(PlayerLocalR.string.player_controls_next_episode)
+                skipSegmentButton.isVisible = true
+                skipSegmentButton.setOnClickListener {
+                    player.seekToNextMediaItem()
+                    skipSegmentButton.isVisible = false
+                }
             }
         } else {
+            stopNextEpisodeCountdown()
             skipSegmentButton.isVisible = false
         }
     }
@@ -1297,11 +1467,44 @@ private fun MobilePlaybackEndedOverlay(
 private fun LiveTvChannelDrawer(
     channels: List<JellyxChannel>,
     currentChannelId: UUID?,
+    epgNowEpochSec: Long,
     timeFormatter: DateTimeFormatter,
     onSelectChannel: (UUID) -> Unit,
     onToggleFavorite: (UUID) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val categories = remember(channels) {
+        channels.map { it.group.trim() }.filter { it.isNotBlank() }.distinct()
+    }
+    var selectedFilter by remember { mutableStateOf("Todos") }
+    val filterOptions = remember(categories) {
+        buildList {
+            add("Todos")
+            add("Favoritos")
+            addAll(categories)
+        }
+    }
+    val filteredChannels = remember(channels, selectedFilter) {
+        when (selectedFilter) {
+            "Todos" -> channels
+            "Favoritos" -> channels.filter { it.favorite }
+            else -> channels.filter { it.group.trim() == selectedFilter }
+        }
+    }
+    val nowDateTime = remember(epgNowEpochSec) {
+        Instant.ofEpochSecond(epgNowEpochSec)
+            .atZone(ZoneId.systemDefault())
+            .toLocalDateTime()
+    }
+    val currentIndex = remember(filteredChannels, currentChannelId) {
+        filteredChannels.indexOfFirst { it.id == currentChannelId }
+    }
+    val targetScrollIndex = if (currentIndex >= 0) (currentIndex - 2).coerceAtLeast(0) else 0
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = targetScrollIndex)
+    LaunchedEffect(currentChannelId, selectedFilter) {
+        listState.scrollToItem(targetScrollIndex)
+    }
+
     Row(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier =
@@ -1322,7 +1525,7 @@ private fun LiveTvChannelDrawer(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 ComposeText(
-                    text = "Canales (${channels.size})",
+                    text = "Canales (${filteredChannels.size})",
                     color = ComposeColor.White,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
@@ -1336,26 +1539,80 @@ private fun LiveTvChannelDrawer(
                 }
             }
 
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(filterOptions, key = { it }) { filter ->
+                    val isFilterSelected = filter == selectedFilter
+                    val chipShape = RoundedCornerShape(16.dp)
+                    Box(
+                        modifier =
+                            Modifier.clip(chipShape)
+                                .background(
+                                    if (isFilterSelected) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+                                    } else {
+                                        ComposeColor.White.copy(alpha = 0.08f)
+                                    }
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color =
+                                        if (isFilterSelected) MaterialTheme.colorScheme.primary
+                                        else ComposeColor.White.copy(alpha = 0.14f),
+                                    shape = chipShape,
+                                )
+                                .clickable { selectedFilter = filter }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        ComposeText(
+                            text = filter,
+                            color =
+                                if (isFilterSelected) ComposeColor.White
+                                else ComposeColor.White.copy(alpha = 0.78f),
+                            fontSize = 11.sp,
+                            fontWeight =
+                                if (isFilterSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                items(channels, key = { it.id }) { channel ->
+                items(filteredChannels, key = { it.id }) { channel ->
                     val isSelected = channel.id == currentChannelId
                     val itemShape = RoundedCornerShape(10.dp)
+                    val logoModel = channel.images.primary ?: channel.images.backdrop
+                    val program = channel.currentProgram
+                    val epgProgress =
+                        computeProgramProgress(
+                            start = program?.startDate,
+                            end = program?.endDate,
+                            now = nowDateTime,
+                        )
                     Row(
                         modifier =
                             Modifier.fillMaxWidth()
                                 .clip(itemShape)
                                 .background(
-                                    if (isSelected) ComposeColor.White.copy(alpha = 0.14f)
-                                    else ComposeColor.White.copy(alpha = 0.05f)
+                                    if (isSelected) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                    } else {
+                                        ComposeColor.White.copy(alpha = 0.05f)
+                                    }
                                 )
                                 .then(
                                     if (isSelected) {
                                         Modifier.border(
-                                            1.dp,
-                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                                            1.5.dp,
+                                            MaterialTheme.colorScheme.primary,
                                             itemShape,
                                         )
                                     } else {
@@ -1377,9 +1634,9 @@ private fun LiveTvChannelDrawer(
                             )
                         }
 
-                        if (channel.images.primary != null) {
+                        if (logoModel != null) {
                             AsyncImage(
-                                model = channel.images.primary,
+                                model = logoModel,
                                 contentDescription = channel.displayName,
                                 contentScale = ContentScale.Fit,
                                 error = painterResource(CoreR.drawable.ic_tv),
@@ -1409,17 +1666,39 @@ private fun LiveTvChannelDrawer(
 
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
-                            ComposeText(
-                                text = channel.displayName,
-                                color = ComposeColor.White,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val program = channel.currentProgram
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                ComposeText(
+                                    text = channel.displayName,
+                                    color = ComposeColor.White,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (isSelected) {
+                                    ComposeText(
+                                        text = "Actual",
+                                        color = ComposeColor.White,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        modifier =
+                                            Modifier.clip(RoundedCornerShape(6.dp))
+                                                .background(
+                                                    MaterialTheme.colorScheme.primary.copy(
+                                                        alpha = 0.85f
+                                                    )
+                                                )
+                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
                             val programLabel =
                                 if (program != null && program.name.isNotBlank()) {
                                     val endSuffix =
@@ -1436,6 +1715,25 @@ private fun LiveTvChannelDrawer(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (epgProgress != null) {
+                                Box(
+                                    modifier =
+                                        Modifier.fillMaxWidth()
+                                            .height(3.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(ComposeColor.White.copy(alpha = 0.16f))
+                                ) {
+                                    Box(
+                                        modifier =
+                                            Modifier.fillMaxWidth(
+                                                    epgProgress.coerceIn(0.03f, 1f)
+                                                )
+                                                .fillMaxHeight()
+                                                .clip(RoundedCornerShape(2.dp))
+                                                .background(MaterialTheme.colorScheme.primary)
+                                    )
+                                }
+                            }
                         }
 
                         IconButton(
@@ -1482,6 +1780,15 @@ private fun VodEpisodesDrawer(
     onSelectEpisode: (UUID) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val currentIndex = remember(episodes, currentEpisodeId) {
+        episodes.indexOfFirst { it.id == currentEpisodeId }
+    }
+    val targetScrollIndex = if (currentIndex >= 0) (currentIndex - 2).coerceAtLeast(0) else 0
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = targetScrollIndex)
+    LaunchedEffect(episodes, currentEpisodeId) {
+        listState.scrollToItem(targetScrollIndex)
+    }
+
     Row(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier =
@@ -1517,6 +1824,7 @@ private fun VodEpisodesDrawer(
             }
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -1528,14 +1836,17 @@ private fun VodEpisodesDrawer(
                             Modifier.fillMaxWidth()
                                 .clip(itemShape)
                                 .background(
-                                    if (isSelected) ComposeColor.White.copy(alpha = 0.14f)
-                                    else ComposeColor.White.copy(alpha = 0.05f)
+                                    if (isSelected) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                    } else {
+                                        ComposeColor.White.copy(alpha = 0.05f)
+                                    }
                                 )
                                 .then(
                                     if (isSelected) {
                                         Modifier.border(
-                                            1.dp,
-                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                                            1.5.dp,
+                                            MaterialTheme.colorScheme.primary,
                                             itemShape,
                                         )
                                     } else {
@@ -1579,15 +1890,38 @@ private fun VodEpisodesDrawer(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            ComposeText(
-                                text =
-                                    "S${episode.parentIndexNumber}:E${episode.indexNumber} · ${episode.name}",
-                                color = ComposeColor.White,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                ComposeText(
+                                    text =
+                                        "S${episode.parentIndexNumber}:E${episode.indexNumber} · ${episode.name}",
+                                    color = ComposeColor.White,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (isSelected) {
+                                    ComposeText(
+                                        text = "Reproduciendo",
+                                        color = ComposeColor.White,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        modifier =
+                                            Modifier.clip(RoundedCornerShape(6.dp))
+                                                .background(
+                                                    MaterialTheme.colorScheme.primary.copy(
+                                                        alpha = 0.85f
+                                                    )
+                                                )
+                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
                             if (episode.overview.isNotBlank()) {
                                 ComposeText(
                                     text = episode.overview,
@@ -1624,4 +1958,99 @@ private fun VodEpisodesDrawer(
                     }
         )
     }
+}
+
+@Composable
+private fun WatchPartyDialog(
+    groups: List<SyncPlayGroupInfo>,
+    activeGroupName: String?,
+    onCreateGroup: (String) -> Unit,
+    onJoinGroup: (SyncPlayGroupInfo) -> Unit,
+    onLeaveGroup: () -> Unit,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var groupNameInput by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { ComposeText(text = "Watch Party (SyncPlay)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (!activeGroupName.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        ComposeText(
+                            text = "Grupo activo: $activeGroupName",
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        TextButton(onClick = onLeaveGroup) { ComposeText("Salir") }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = groupNameInput,
+                        onValueChange = { groupNameInput = it },
+                        placeholder = { ComposeText("Nombre de la sala") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    ComposeButton(
+                        onClick = {
+                            val name = groupNameInput.trim()
+                            if (name.isNotEmpty()) {
+                                onCreateGroup(name)
+                                groupNameInput = ""
+                            }
+                        }
+                    ) {
+                        ComposeText("Crear")
+                    }
+                }
+
+                if (groups.isEmpty()) {
+                    ComposeText(
+                        text = "No hay salas activas.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().height(160.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(groups, key = { it.groupId }) { group ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                ComposeText(
+                                    text = "${group.groupName} (${group.participants.size})",
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                TextButton(onClick = { onJoinGroup(group) }) {
+                                    ComposeText("Unirse")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = { TextButton(onClick = onRefresh) { ComposeText("Actualizar") } },
+        confirmButton = { TextButton(onClick = onDismiss) { ComposeText("Cerrar") } },
+    )
 }

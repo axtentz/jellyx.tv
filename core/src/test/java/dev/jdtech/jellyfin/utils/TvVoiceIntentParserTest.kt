@@ -151,6 +151,30 @@ class TvVoiceIntentParserTest {
         )
 
         assertEquals(
+            TvIncomingCommand.VoiceSearch(query = "The Matrix", autoPlayFirst = false),
+            TvVoiceIntentParser.parseRaw(
+                action = TvVoiceIntentParser.ACTION_WEB_SEARCH,
+                scheme = null,
+                host = null,
+                pathSegments = emptyList(),
+                uriQueryParams = emptyMap(),
+                extras = mapOf(SearchManager.QUERY to "The Matrix"),
+            ),
+        )
+
+        assertEquals(
+            TvIncomingCommand.OpenSearchScreen,
+            TvVoiceIntentParser.parseRaw(
+                action = TvVoiceIntentParser.ACTION_WEB_SEARCH,
+                scheme = null,
+                host = null,
+                pathSegments = emptyList(),
+                uriQueryParams = emptyMap(),
+                extras = emptyMap(),
+            ),
+        )
+
+        assertEquals(
             TvIncomingCommand.OpenSearchScreen,
             TvVoiceIntentParser.parseRaw(
                 action = Intent.ACTION_SEARCH,

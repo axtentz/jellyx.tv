@@ -54,6 +54,7 @@ import dev.jdtech.jellyfin.setup.presentation.login.LoginAction
 import dev.jdtech.jellyfin.setup.presentation.login.LoginEvent
 import dev.jdtech.jellyfin.setup.presentation.login.LoginState
 import dev.jdtech.jellyfin.setup.presentation.login.LoginViewModel
+import dev.jdtech.jellyfin.telemetry.DebugTelemetry
 import dev.jdtech.jellyfin.utils.ObserveAsEvents
 
 @Composable
@@ -74,7 +75,10 @@ fun LoginScreen(
 
     ObserveAsEvents(viewModel.events) { event ->
         when (event) {
-            is LoginEvent.Success -> onSuccess()
+            is LoginEvent.Success -> {
+                DebugTelemetry.notifyUserAuthenticated()
+                onSuccess()
+            }
         }
     }
 

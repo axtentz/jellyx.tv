@@ -144,6 +144,7 @@ fun SearchScreen(
                 } else {
                     pendingAutoPlayQuery = null
                     query = ""
+                    delay(50L)
                     runCatching { searchFieldFocusRequester.requestFocus() }
                 }
             }

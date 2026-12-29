@@ -28,6 +28,7 @@ import dev.jdtech.jellyfin.telemetry.DebugTelemetryConfig
 import dev.jdtech.jellyfin.work.MpvCleanupWorker
 import dev.jdtech.jellyfin.work.SyncWorker
 import dev.jdtech.jellyfin.work.UpdateCheckWorker
+import dev.jdtech.jellyfin.work.WatchedDownloadsCleanupWorker
 import javax.inject.Inject
 import kotlin.time.ExperimentalTime
 import okio.Path.Companion.toOkioPath
@@ -91,6 +92,7 @@ class BaseApplication : Application(), Configuration.Provider, SingletonImageLoa
 
         scheduleUserDataSync(workManager)
         UpdateCheckWorker.schedulePeriodicCheck(workManager)
+        WatchedDownloadsCleanupWorker.schedulePeriodicCleanup(workManager)
 
         if (!appPreferences.getValue(appPreferences.mpvMigrated)) {
             scheduleMpvCleanup(workManager)

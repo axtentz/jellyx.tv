@@ -88,6 +88,11 @@ class AppPreferences @Inject constructor(val sharedPreferences: SharedPreference
     // Downloads
     val downloadOverMobileData = Preference("pref_downloads_mobile_data", false)
     val downloadWhenRoaming = Preference("pref_downloads_roaming", false)
+    val autoDownloadNextEpisode = Preference("pref_downloads_auto_next_episode", false)
+    val autoDownloadTriggerMinutes =
+        Preference<String?>("pref_downloads_auto_next_trigger_minutes", "5")
+    val autoDownloadWifiOnly = Preference("pref_downloads_auto_next_wifi_only", true)
+    val autoDeleteWatchedDownloads = Preference("pref_downloads_auto_delete_watched", true)
 
     // Network
     val requestTimeout =

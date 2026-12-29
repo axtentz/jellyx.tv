@@ -9,6 +9,8 @@ interface Downloader {
         item: JellyxItem,
         sourceId: String,
         storageIndex: Int = 0,
+        forceWifiOnly: Boolean = false,
+        isAutoDownload: Boolean = false,
     ): Pair<Long, UiText?>
 
     suspend fun cancelDownload(item: JellyxItem, downloadId: Long)

@@ -61,15 +61,56 @@ class DownloaderImpl(
         item: JellyxItem,
         sourceId: String,
         storageIndex: Int,
+        forceWifiOnly: Boolean,
+        isAutoDownload: Boolean,
     ): Pair<Long, UiText?> = coroutineScope {
+        var insertedDownloadId: Long? = null
+        var insertedSourceId: String? = null
         try {
             val itemPolicy = DownloadPolicyValidator.validateItem(item)
             if (itemPolicy is DownloadPolicyResult.Denied) {
                 return@coroutineScope Pair(-1, UiText.DynamicString(itemPolicy.reason))
             }
 
-            checkNetworkDownloadPolicy()?.let { deniedReason ->
+            checkNetworkDownloadPolicy(forceWifiOnly = forceWifiOnly)?.let { deniedReason ->
                 return@coroutineScope Pair(-1, UiText.DynamicString(deniedReason))
+            }
+
+            val storageDir =
+                File(context.noBackupFilesDir, OFFLINE_CACHE_DIR_NAME).apply { mkdirs() }
+            val policyResult = DownloadPolicyValidator.validateDeviceAndStorage(context, storageDir)
+            if (policyResult is DownloadPolicyResult.Denied) {
+                return@coroutineScope Pair(-1, UiText.DynamicString(policyResult.reason))
+            }
+
+            val uniqueWorkName = uniqueWorkNameFor(item.id)
+            // Idempotency guard: do not delete/overwrite completed local downloads or active jobs.
+            val existingSources = database.getSources(item.id)
+            val existingCompleted =
+                existingSources.firstOrNull { existing ->
+                    !existing.path.endsWith(".download") &&
+                        File(existing.path).let { it.exists() && it.length() > 0L }
+                }
+            if (existingCompleted != null) {
+                val existingId = existingCompleted.downloadId
+                return@coroutineScope if (existingId != null) {
+                    Pair(existingId, null)
+                } else {
+                    Pair(-1, UiText.DynamicString("Este elemento ya está descargado."))
+                }
+            }
+            val existingPending = existingSources.firstOrNull { it.path.endsWith(".download") }
+            if (
+                existingPending != null &&
+                    (isUniqueWorkActive(uniqueWorkName) ||
+                        existingPending.downloadId?.let { transferRegistry.contains(it) } == true)
+            ) {
+                val existingId = existingPending.downloadId
+                return@coroutineScope if (existingId != null) {
+                    Pair(existingId, null)
+                } else {
+                    Pair(-1, UiText.DynamicString("Ya hay una descarga activa para este elemento."))
+                }
             }
 
             val allSources = jellyfinRepository.getMediaSources(item.id, true)
@@ -88,20 +129,14 @@ class DownloaderImpl(
                 return@coroutineScope Pair(-1, UiText.StringResource(CoreR.string.unknown_error))
             }
 
-            val storageDir =
-                File(context.noBackupFilesDir, OFFLINE_CACHE_DIR_NAME).apply { mkdirs() }
-            val policyResult = DownloadPolicyValidator.validateDeviceAndStorage(context, storageDir)
-            if (policyResult is DownloadPolicyResult.Denied) {
-                return@coroutineScope Pair(-1, UiText.DynamicString(policyResult.reason))
-            }
-
             val stats = StatFs(storageDir.path)
-            if (source.size > 0L && stats.availableBytes < source.size) {
+            val requiredBytes = DownloadPolicyValidator.requiredStorageBytes(source.size)
+            if (!DownloadPolicyValidator.hasRequiredFreeStorage(stats.availableBytes, source.size)) {
                 return@coroutineScope Pair(
                     -1,
                     UiText.StringResource(
                         CoreR.string.not_enough_storage,
-                        Formatter.formatFileSize(context, source.size),
+                        Formatter.formatFileSize(context, requiredBytes),
                         Formatter.formatFileSize(context, stats.availableBytes),
                     ),
                 )
@@ -117,11 +152,15 @@ class DownloaderImpl(
 
             val finalFile = File(storageDir, "${item.id}.${source.id}.jellyx")
             val pendingFile = File(storageDir, "${item.id}.${source.id}.jellyx.download")
+            if (finalFile.exists() && finalFile.length() > 0L) {
+                return@coroutineScope Pair(
+                    existingCompleted?.downloadId ?: -1L,
+                    if (existingCompleted?.downloadId != null) null
+                    else UiText.DynamicString("Este elemento ya está descargado."),
+                )
+            }
             if (pendingFile.exists()) {
                 pendingFile.delete()
-            }
-            if (finalFile.exists()) {
-                finalFile.delete()
             }
 
             val downloadId = downloadIdGenerator.incrementAndGet()
@@ -155,9 +194,31 @@ class DownloaderImpl(
                 }
             }
 
-            val sourceDto = source.toJellyxSourceDto(item.id, pendingFile.path)
+            val sourceDto =
+                source.toJellyxSourceDto(
+                    itemId = item.id,
+                    path = pendingFile.path,
+                    isAutoDownloaded = isAutoDownload,
+                )
             database.insertSource(sourceDto.copy(downloadId = downloadId))
-            database.insertUserData(item.toJellyxUserDataDto(jellyfinRepository.getUserId()))
+            insertedDownloadId = downloadId
+            insertedSourceId = source.id
+
+            val userId = jellyfinRepository.getUserId()
+            val existingUserData = database.getUserData(item.id, userId)
+            if (existingUserData == null) {
+                database.insertUserData(item.toJellyxUserDataDto(userId))
+            } else if (!existingUserData.toBeSynced) {
+                val playedAt =
+                    if (item.played) {
+                        existingUserData.playedAtEpochMs ?: System.currentTimeMillis()
+                    } else {
+                        null
+                    }
+                database.insertUserData(
+                    item.toJellyxUserDataDto(userId, playedAtEpochMs = playedAt)
+                )
+            }
 
             for (embeddedStream in source.mediaStreams.filter { !it.isExternal }) {
                 database.insertMediaStream(
@@ -199,7 +260,6 @@ class DownloaderImpl(
             }
             startImagesDownloader(item)
 
-            val uniqueWorkName = uniqueWorkNameFor(item.id)
             transferRegistry.put(
                 downloadId = downloadId,
                 uniqueWorkName = uniqueWorkName,
@@ -208,12 +268,14 @@ class DownloaderImpl(
             )
 
             val allowMetered = appPreferences.getValue(appPreferences.downloadOverMobileData)
-            val constraints =
-                Constraints.Builder()
-                    .setRequiredNetworkType(
-                        if (allowMetered) NetworkType.CONNECTED else NetworkType.UNMETERED
-                    )
-                    .build()
+            val allowRoaming = appPreferences.getValue(appPreferences.downloadWhenRoaming)
+            val networkType =
+                DownloadPolicyValidator.resolveNetworkType(
+                    allowMetered = allowMetered,
+                    allowRoaming = allowRoaming,
+                    forceWifiOnly = forceWifiOnly,
+                )
+            val constraints = Constraints.Builder().setRequiredNetworkType(networkType).build()
 
             val request =
                 OneTimeWorkRequestBuilder<MediaDownloadWorker>()
@@ -241,16 +303,13 @@ class DownloaderImpl(
 
             return@coroutineScope Pair(downloadId, null)
         } catch (e: Exception) {
-            try {
-                val fallbackSource =
-                    jellyfinRepository.getMediaSources(item.id).let { sources ->
-                        DownloadPolicyValidator.select1080pSdrSourceForDownload(sources)
-                            ?: sources.firstOrNull { it.id == sourceId }
-                    }
-                if (fallbackSource != null) {
-                    deleteItem(item, fallbackSource)
-                }
-            } catch (_: Exception) {}
+            if (insertedDownloadId != null && insertedSourceId != null) {
+                try {
+                    transferRegistry.remove(insertedDownloadId)
+                    database.deleteMediaStreamsBySourceId(insertedSourceId)
+                    database.deleteSource(insertedSourceId)
+                } catch (_: Exception) {}
+            }
             Timber.e(e)
             return@coroutineScope Pair(
                 -1,
@@ -282,13 +341,13 @@ class DownloaderImpl(
                 val remainingEpisodes = database.getEpisodesBySeasonId(item.seasonId)
                 if (remainingEpisodes.isEmpty()) {
                     database.deleteSeason(item.seasonId)
-                    database.deleteUserData(item.seasonId)
+                    deleteUserDataIfSynced(item.seasonId)
                     File(context.filesDir, "trickplay/${item.seasonId}").deleteRecursively()
                     File(context.filesDir, "images/${item.seasonId}").deleteRecursively()
                     val remainingSeasons = database.getSeasonsByShowId(item.seriesId)
                     if (remainingSeasons.isEmpty()) {
                         database.deleteShow(item.seriesId)
-                        database.deleteUserData(item.seriesId)
+                        deleteUserDataIfSynced(item.seriesId)
                         File(context.filesDir, "trickplay/${item.seriesId}").deleteRecursively()
                         File(context.filesDir, "images/${item.seriesId}").deleteRecursively()
                     }
@@ -310,10 +369,25 @@ class DownloaderImpl(
         }
         database.deleteMediaStreamsBySourceId(source.id)
 
-        database.deleteUserData(item.id)
+        deleteUserDataIfSynced(item.id)
 
         File(context.filesDir, "trickplay/${item.id}").deleteRecursively()
         File(context.filesDir, "images/${item.id}").deleteRecursively()
+    }
+
+    private suspend fun deleteUserDataIfSynced(itemId: UUID) {
+        val userId =
+            runCatching { jellyfinRepository.getUserId() }.getOrNull()
+                ?: appPreferences.getValue(appPreferences.currentServer)?.let { serverId ->
+                    database.getServerCurrentUser(serverId)?.id
+                }
+        if (userId == null) {
+            return
+        }
+        if (database.getUserData(itemId, userId)?.toBeSynced == true) {
+            return
+        }
+        database.deleteUserData(itemId)
     }
 
     override suspend fun getProgress(downloadId: Long?): Pair<Int, Int> {
@@ -356,6 +430,13 @@ class DownloaderImpl(
                     if (finalFile.exists() && finalFile.length() > 0L) {
                         pendingFile.delete()
                         database.setSourcePath(source.id, finalPath)
+                        if (source.downloadedAtEpochMs == null) {
+                            database.setSourceDownloadedAt(
+                                source.id,
+                                finalFile.lastModified().takeIf { it > 0L }
+                                    ?: System.currentTimeMillis(),
+                            )
+                        }
                     } else {
                         pendingFile.delete()
                         val userId = jellyfinRepository.getUserId()
@@ -407,7 +488,52 @@ class DownloaderImpl(
                     }
                 }
             }
+            sweepOrphanOfflineCacheFiles()
         }
+
+    private suspend fun sweepOrphanOfflineCacheFiles() {
+        runCatching {
+            val storageDir = File(context.noBackupFilesDir, OFFLINE_CACHE_DIR_NAME)
+            if (!storageDir.exists() || !storageDir.isDirectory) return
+            val trackedPaths = mutableSetOf<String>()
+            val allSources =
+                database.getAllCompletedLocalSources() + database.getPendingDownloadSources()
+            for (src in allSources) {
+                if (src.path.isNotBlank()) {
+                    trackedPaths.add(File(src.path).absolutePath)
+                    if (src.path.endsWith(".download")) {
+                        trackedPaths.add(File(src.path.removeSuffix(".download")).absolutePath)
+                    }
+                }
+                for (ms in database.getMediaStreamsBySourceId(src.id)) {
+                    if (ms.path.isNotBlank()) {
+                        trackedPaths.add(File(ms.path).absolutePath)
+                        if (ms.path.endsWith(".download")) {
+                            trackedPaths.add(File(ms.path.removeSuffix(".download")).absolutePath)
+                        }
+                    }
+                }
+            }
+            for (ms in database.getPendingDownloadMediaStreams()) {
+                if (ms.path.isNotBlank()) {
+                    trackedPaths.add(File(ms.path).absolutePath)
+                    if (ms.path.endsWith(".download")) {
+                        trackedPaths.add(File(ms.path.removeSuffix(".download")).absolutePath)
+                    }
+                }
+            }
+            val nowMs = System.currentTimeMillis()
+            storageDir.listFiles().orEmpty().forEach { file ->
+                if (
+                    file.isFile &&
+                        file.absolutePath !in trackedPaths &&
+                        nowMs - file.lastModified() > ORPHAN_FILE_MIN_AGE_MS
+                ) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
 
     private fun isUniqueWorkActive(uniqueWorkName: String): Boolean {
         return runCatching {
@@ -421,15 +547,18 @@ class DownloaderImpl(
             .getOrDefault(false)
     }
 
-    private fun checkNetworkDownloadPolicy(): String? {
+    private fun checkNetworkDownloadPolicy(forceWifiOnly: Boolean = false): String? {
         val allowMetered = appPreferences.getValue(appPreferences.downloadOverMobileData)
         val allowRoaming = appPreferences.getValue(appPreferences.downloadWhenRoaming)
-        if (allowMetered && allowRoaming) return null
+        if (!forceWifiOnly && allowMetered && allowRoaming) return null
 
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
         val network = cm.activeNetwork ?: return "Sin conexión de red disponible."
         val caps = cm.getNetworkCapabilities(network)
 
+        if (forceWifiOnly && cm.isActiveNetworkMetered) {
+            return "La autodescarga requiere conexión Wi-Fi."
+        }
         if (!allowMetered && cm.isActiveNetworkMetered) {
             return "La descarga por datos móviles está desactivada en ajustes."
         }
@@ -492,5 +621,6 @@ class DownloaderImpl(
 
     companion object {
         private const val OFFLINE_CACHE_DIR_NAME = "offline_cache"
+        private const val ORPHAN_FILE_MIN_AGE_MS = 60_000L
     }
 }

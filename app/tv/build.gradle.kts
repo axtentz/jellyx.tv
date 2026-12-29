@@ -67,6 +67,14 @@ android {
         }
 
         named("debug") {
+            if (
+                providers
+                    .gradleProperty("includeX86Abi")
+                    .orNull
+                    ?.equals("true", ignoreCase = true) == true
+            ) {
+                ndk { abiFilters += "x86_64" }
+            }
             applicationIdSuffix = ".debug"
             isMinifyEnabled = true
             isShrinkResources = true

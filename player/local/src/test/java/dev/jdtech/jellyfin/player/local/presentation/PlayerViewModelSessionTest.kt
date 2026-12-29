@@ -906,4 +906,16 @@ class PlayerViewModelSessionTest {
 
             collectorJob.cancel()
         }
+
+    @Test
+    fun `selectSpeed updates uiState playbackSpeed and next episode constants are 10s`() {
+        assertEquals(1f, viewModel.uiState.value.playbackSpeed)
+        viewModel.selectSpeed(1.5f)
+        assertEquals(1.5f, viewModel.playbackSpeed)
+        assertEquals(1.5f, viewModel.uiState.value.playbackSpeed)
+        verify { mockPlayer.setPlaybackSpeed(1.5f) }
+
+        assertEquals(10, PlayerViewModel.NEXT_EPISODE_COUNTDOWN_SECONDS)
+        assertEquals(10_000L, PlayerViewModel.NEXT_EPISODE_FALLBACK_WINDOW_MS)
+    }
 }

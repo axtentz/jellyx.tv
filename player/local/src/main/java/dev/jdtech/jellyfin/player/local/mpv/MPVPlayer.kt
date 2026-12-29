@@ -434,6 +434,7 @@ class MPVPlayer(
     private var initialCommands = mutableListOf<Array<String>>()
     private var initialIndex: Int = 0
     private var initialSeekTo: Long = 0L
+    private var lastSeekOldPositionMs: Long? = null
     private var pendingInitialIndex: Int? = null
     private var oldMediaItem: MediaItem? = null
     private var zoomEnabled: Boolean = false
@@ -513,6 +514,7 @@ class MPVPlayer(
                 "seekable" -> {
                     if (isSeekable != value) {
                         isSeekable = value
+                        notifyTimelineAndCommandsChanged()
                     }
                 }
             }
@@ -523,11 +525,16 @@ class MPVPlayer(
         handler.post {
             if (isReleased) return@post
             when (property) {
-                "time-pos" -> currentPositionMs = value * C.MILLIS_PER_SECOND
+                "time-pos" -> {
+                    if (isPlayerReady || initialSeekTo <= 0L) {
+                        currentPositionMs = (value * C.MILLIS_PER_SECOND).coerceAtLeast(0L)
+                    }
+                }
                 "duration" -> {
                     val newDuration = value * C.MILLIS_PER_SECOND
                     if (currentDurationMs != newDuration) {
                         currentDurationMs = newDuration
+                        notifyTimelineAndCommandsChanged()
                     }
                 }
                 "demuxer-cache-time" -> currentCacheDurationMs = value * C.MILLIS_PER_SECOND
@@ -586,8 +593,10 @@ class MPVPlayer(
             if (isReleased) return@post
             when (property) {
                 "time-pos" -> {
-                    currentPositionMs =
-                        (value * C.MILLIS_PER_SECOND).toLong().coerceAtLeast(0L)
+                    if (isPlayerReady || initialSeekTo <= 0L) {
+                        currentPositionMs =
+                            (value * C.MILLIS_PER_SECOND).toLong().coerceAtLeast(0L)
+                    }
                 }
                 "demuxer-cache-duration" -> {
                     currentCacheAheadMs = (value * C.MILLIS_PER_SECOND).toLong().coerceAtLeast(0L)
@@ -636,6 +645,7 @@ class MPVPlayer(
                     currentDurationMs =
                         (mpvLib.getPropertyDouble("duration")?.times(C.MILLIS_PER_SECOND))?.toLong()
                     applyZoomProperties()
+                    notifyTimelineAndCommandsChanged()
                     val vo =
                         mpvLib.getPropertyString("current-vo")
                             ?: mpvLib.getPropertyString("vo")
@@ -725,16 +735,24 @@ class MPVPlayer(
                     }
                 }
                 MpvEvent.MPV_EVENT_SEEK -> {
+                    val oldPos = buildPositionInfo(lastSeekOldPositionMs ?: currentPosition)
+                    val newPos = buildPositionInfo(currentPosition)
+                    lastSeekOldPositionMs = null
                     setPlayerStateAndNotifyIfChanged(playbackState = STATE_BUFFERING)
                     listeners.sendEvent(EVENT_POSITION_DISCONTINUITY) { listener ->
-                        @Suppress("DEPRECATION")
-                        listener.onPositionDiscontinuity(DISCONTINUITY_REASON_SEEK)
+                        listener.onPositionDiscontinuity(
+                            oldPos,
+                            newPos,
+                            DISCONTINUITY_REASON_SEEK,
+                        )
                     }
                 }
                 MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
                     if (!isPlayerReady) {
                         isPlayerReady = true
-                        seekTo(C.TIME_UNSET)
+                        if (initialSeekTo > 0L) {
+                            seekTo(C.TIME_UNSET)
+                        }
                         if (playbackParameters.speed != 1f) {
                             mpvLib.setPropertyDouble("speed", playbackParameters.speed.toDouble())
                         }
@@ -751,6 +769,7 @@ class MPVPlayer(
                         for (videoListener in videoListeners) {
                             videoListener.onRenderedFirstFrame()
                         }
+                        notifyTimelineAndCommandsChanged()
                         setPlayerStateAndNotifyIfChanged(
                             playWhenReady = currentPlayWhenReady,
                             playbackState = STATE_READY,
@@ -765,6 +784,32 @@ class MPVPlayer(
                 else -> Unit
             }
         }
+    }
+
+    private fun notifyTimelineAndCommandsChanged() {
+        val commands = availableCommands
+        listeners.queueEvent(EVENT_TIMELINE_CHANGED) { listener ->
+            listener.onTimelineChanged(timeline, TIMELINE_CHANGE_REASON_SOURCE_UPDATE)
+        }
+        listeners.queueEvent(EVENT_AVAILABLE_COMMANDS_CHANGED) { listener ->
+            listener.onAvailableCommandsChanged(commands)
+        }
+        listeners.flushEvents()
+    }
+
+    private fun buildPositionInfo(positionMs: Long): Player.PositionInfo {
+        val safePositionMs = positionMs.coerceAtLeast(0L)
+        return Player.PositionInfo(
+            /* windowUid = */ currentMediaItemIndex,
+            /* mediaItemIndex = */ currentMediaItemIndex,
+            /* mediaItem = */ currentMediaItem,
+            /* periodUid = */ currentMediaItemIndex,
+            /* periodIndex = */ currentMediaItemIndex,
+            /* positionMs = */ safePositionMs,
+            /* contentPositionMs = */ safePositionMs,
+            /* adGroupIndex = */ C.INDEX_UNSET,
+            /* adIndexInAdGroup = */ C.INDEX_UNSET,
+        )
     }
 
     private fun notifyVideoSizeChangedIfReady() {
@@ -848,7 +893,7 @@ class MPVPlayer(
                     /* elapsedRealtimeEpochOffsetMs = */ C.TIME_UNSET,
                     /* isSeekable = */ isSeekable,
                     /* isDynamic = */ false,
-                    /* liveConfiguration = */ currentMediaItem.liveConfiguration,
+                    /* liveConfiguration = */ if (isLiveTvMode) currentMediaItem.liveConfiguration else null,
                     /* defaultPositionUs = */ 0,
                     /* durationUs = */ Util.msToUs(currentDurationMs ?: C.TIME_UNSET),
                     /* firstPeriodIndex = */ windowIndex,
@@ -1399,11 +1444,20 @@ class MPVPlayer(
         if (isReleased) return
         if (mediaItemIndex == currentMediaItemIndex) {
             val isExplicitSeek = positionMs != C.TIME_UNSET
-            val targetPos = if (isExplicitSeek) positionMs.coerceAtLeast(0L) else initialSeekTo
+            val rawTargetPos = if (isExplicitSeek) positionMs else initialSeekTo
+            val duration = currentDurationMs
+            val targetPos =
+                if (duration != null && duration > 0L) {
+                    rawTargetPos.coerceIn(0L, duration)
+                } else {
+                    rawTargetPos.coerceAtLeast(0L)
+                }
+            val previousPos = currentPosition
             initialSeekTo =
                 if (isPlayerReady) {
                     val shouldIssueSeek = if (isExplicitSeek) targetPos >= 0L else targetPos > 0L
                     if (shouldIssueSeek) {
+                        lastSeekOldPositionMs = previousPos
                         currentPositionMs = targetPos
                         mpvLib.command(
                             arrayOf(

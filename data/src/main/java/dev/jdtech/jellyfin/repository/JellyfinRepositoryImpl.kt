@@ -119,17 +119,34 @@ class JellyfinRepositoryImpl(
             jellyfinApi.userViewApi.getUserViews(userId).content.items
         }
 
+    private suspend fun syncLocalPlayedTimestampIfDownloaded(
+        userId: UUID,
+        itemId: UUID,
+        playedOnline: Boolean,
+    ) {
+        if (!playedOnline) return
+        if (database.getSources(itemId).isEmpty()) return
+        val existing = database.getUserData(itemId, userId)
+        if (existing?.toBeSynced == true) return
+        if (existing == null || !existing.played || existing.playedAtEpochMs == null) {
+            database.upsertPlayed(userId, itemId, true)
+        }
+    }
+
     override suspend fun getEpisode(itemId: UUID): JellyxEpisode =
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull()
             try {
                 val activeUserId =
                     userId ?: throw IllegalStateException("No active Jellyfin user session")
-                jellyfinApi.libraryApi
-                    .getItem(itemId, activeUserId)
-                    .content
-                    .toJellyxEpisode(this@JellyfinRepositoryImpl, database)
-                    ?: throw NoSuchElementException("Episode not found: $itemId")
+                val episode =
+                    jellyfinApi.libraryApi
+                        .getItem(itemId, activeUserId)
+                        .content
+                        .toJellyxEpisode(this@JellyfinRepositoryImpl, database)
+                        ?: throw NoSuchElementException("Episode not found: $itemId")
+                syncLocalPlayedTimestampIfDownloaded(activeUserId, episode.id, episode.played)
+                episode
             } catch (e: Exception) {
                 if (userId == null) throw e
                 database.getEpisodeOrNull(itemId)?.toJellyxEpisode(database, userId) ?: throw e
@@ -142,10 +159,13 @@ class JellyfinRepositoryImpl(
             try {
                 val activeUserId =
                     userId ?: throw IllegalStateException("No active Jellyfin user session")
-                jellyfinApi.libraryApi
-                    .getItem(itemId, activeUserId)
-                    .content
-                    .toJellyxMovie(this@JellyfinRepositoryImpl, database)
+                val movie =
+                    jellyfinApi.libraryApi
+                        .getItem(itemId, activeUserId)
+                        .content
+                        .toJellyxMovie(this@JellyfinRepositoryImpl, database)
+                syncLocalPlayedTimestampIfDownloaded(activeUserId, movie.id, movie.played)
+                movie
             } catch (e: Exception) {
                 if (userId == null) throw e
                 database.getMovieOrNull(itemId)?.toJellyxMovie(database, userId) ?: throw e
@@ -195,10 +215,15 @@ class JellyfinRepositoryImpl(
     override suspend fun getItem(itemId: UUID): JellyxItem? =
         withContext(Dispatchers.IO) {
             val userId = requireUserId()
-            jellyfinApi.libraryApi
-                .getItem(itemId = itemId, userId = userId)
-                .content
-                .toJellyxItem(this@JellyfinRepositoryImpl, database)
+            val item =
+                jellyfinApi.libraryApi
+                    .getItem(itemId = itemId, userId = userId)
+                    .content
+                    .toJellyxItem(this@JellyfinRepositoryImpl, database)
+            if (item != null) {
+                syncLocalPlayedTimestampIfDownloaded(userId, item.id, item.played)
+            }
+            item
         }
 
     override suspend fun getItems(

@@ -738,6 +738,55 @@ class SettingsViewModel @Inject constructor(private val appPreferences: AppPrefe
                                                     backendPreference =
                                                         appPreferences.downloadWhenRoaming,
                                                 ),
+                                                PreferenceSwitch(
+                                                    nameStringResource =
+                                                        R.string.auto_download_next_episode,
+                                                    descriptionStringRes =
+                                                        R.string.auto_download_next_episode_summary,
+                                                    supportedDeviceTypes = listOf(DeviceType.PHONE),
+                                                    backendPreference =
+                                                        appPreferences.autoDownloadNextEpisode,
+                                                ),
+                                                PreferenceSelect(
+                                                    nameStringResource =
+                                                        R.string.auto_download_trigger_minutes,
+                                                    dependencies =
+                                                        listOf(
+                                                            appPreferences.autoDownloadNextEpisode
+                                                        ),
+                                                    supportedDeviceTypes = listOf(DeviceType.PHONE),
+                                                    backendPreference =
+                                                        appPreferences.autoDownloadTriggerMinutes,
+                                                    options =
+                                                        R.array
+                                                            .auto_download_trigger_minutes_options,
+                                                    optionValues =
+                                                        R.array
+                                                            .auto_download_trigger_minutes_values,
+                                                ),
+                                                PreferenceSwitch(
+                                                    nameStringResource =
+                                                        R.string.auto_download_wifi_only,
+                                                    descriptionStringRes =
+                                                        R.string.auto_download_wifi_only_summary,
+                                                    dependencies =
+                                                        listOf(
+                                                            appPreferences.autoDownloadNextEpisode
+                                                        ),
+                                                    supportedDeviceTypes = listOf(DeviceType.PHONE),
+                                                    backendPreference =
+                                                        appPreferences.autoDownloadWifiOnly,
+                                                ),
+                                                PreferenceSwitch(
+                                                    nameStringResource =
+                                                        R.string.auto_delete_watched_downloads,
+                                                    descriptionStringRes =
+                                                        R.string
+                                                            .auto_delete_watched_downloads_summary,
+                                                    supportedDeviceTypes = listOf(DeviceType.PHONE),
+                                                    backendPreference =
+                                                        appPreferences.autoDeleteWatchedDownloads,
+                                                ),
                                             )
                                     )
                                 ),

@@ -21,6 +21,7 @@ object TvVoiceIntentParser {
     const val ACTION_MEDIA_PLAY_FROM_SEARCH = MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH
     const val ACTION_VOICE_SEARCH_RESULTS = "android.intent.action.VOICE_SEARCH_RESULTS"
     const val ACTION_VOICE_SEARCH_HANDS_FREE = "android.speech.action.VOICE_SEARCH_HANDS_FREE"
+    const val ACTION_WEB_SEARCH = "android.speech.action.WEB_SEARCH"
 
     private val SEARCH_ACTIONS =
         setOf(
@@ -29,6 +30,7 @@ object TvVoiceIntentParser {
             ACTION_MEDIA_PLAY_FROM_SEARCH,
             ACTION_VOICE_SEARCH_RESULTS,
             ACTION_VOICE_SEARCH_HANDS_FREE,
+            ACTION_WEB_SEARCH,
         )
 
     private val EXTRA_QUERY_KEYS =

@@ -4,6 +4,7 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import androidx.work.NetworkType
 import dev.jdtech.jellyfin.models.JellyxMediaStream
 import dev.jdtech.jellyfin.models.JellyxMovie
 import dev.jdtech.jellyfin.models.JellyxSource
@@ -162,6 +163,45 @@ class DownloadPolicyValidatorTest {
                     listOf(localSource, remote4kSource)
                 )
                 ?.id,
+        )
+    }
+
+    @Test
+    fun `hasRequiredFreeStorage enforces source size plus 2GB margin`() {
+        val oneGb = 1L * 1024L * 1024L * 1024L
+        val twoGb = DownloadPolicyValidator.MIN_FREE_STORAGE_BYTES
+        assertEquals(oneGb + twoGb, DownloadPolicyValidator.requiredStorageBytes(oneGb))
+        assertTrue(!DownloadPolicyValidator.hasRequiredFreeStorage(availableBytes = oneGb + twoGb - 1L, sourceSizeBytes = oneGb))
+        assertTrue(DownloadPolicyValidator.hasRequiredFreeStorage(availableBytes = oneGb + twoGb, sourceSizeBytes = oneGb))
+        assertTrue(!DownloadPolicyValidator.hasRequiredFreeStorage(availableBytes = twoGb - 1L, sourceSizeBytes = 0L))
+        assertTrue(DownloadPolicyValidator.hasRequiredFreeStorage(availableBytes = twoGb, sourceSizeBytes = 0L))
+    }
+
+    @Test
+    fun `resolveNetworkType handles wifi-only, metered, and roaming combinations`() {
+        assertEquals(
+            NetworkType.UNMETERED,
+            DownloadPolicyValidator.resolveNetworkType(allowMetered = false, allowRoaming = false),
+        )
+        assertEquals(
+            NetworkType.UNMETERED,
+            DownloadPolicyValidator.resolveNetworkType(allowMetered = false, allowRoaming = true),
+        )
+        assertEquals(
+            NetworkType.UNMETERED,
+            DownloadPolicyValidator.resolveNetworkType(
+                allowMetered = true,
+                allowRoaming = true,
+                forceWifiOnly = true,
+            ),
+        )
+        assertEquals(
+            NetworkType.NOT_ROAMING,
+            DownloadPolicyValidator.resolveNetworkType(allowMetered = true, allowRoaming = false),
+        )
+        assertEquals(
+            NetworkType.CONNECTED,
+            DownloadPolicyValidator.resolveNetworkType(allowMetered = true, allowRoaming = true),
         )
     }
 }

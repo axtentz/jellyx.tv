@@ -5,7 +5,9 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
 import android.net.Uri
+import androidx.media3.common.PlaybackException
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.SimpleCache
 import dev.jdtech.jellyfin.cache.MediaCacheEvictionBus
@@ -260,5 +262,57 @@ class JellyxCacheManagerTest {
             verify(exactly = 1) { mockCache.removeResource(otherCompactKey) }
             assertTrue(mpvShader.exists())
         }
+
+    @Test
+    fun `LiveTvBypassDataSource falls back to directSource on ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE and remembers bypass`() {
+        val mockCache = mockk<SimpleCache>(relaxed = true)
+        val remoteUrl = "https://example.com/large-movie.mkv"
+        val remoteUri = mockk<Uri>(relaxed = true) {
+            every { scheme } returns "https"
+            every { this@mockk.toString() } returns remoteUrl
+        }
+        val seekSpec = DataSpec(remoteUri, /* position = */ 500_000_000L, /* length = */ -1L)
+
+        val manager = JellyxCacheManager(context, MediaCacheEvictionBus())
+        manager.simpleCacheFactory = { mockCache }
+
+        val outOfRange =
+            DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+
+        var createCount = 0
+        var directOpened = 0
+        var cachedOpened = 0
+        val factory =
+            manager.buildCacheDataSourceFactory {
+                val id = ++createCount
+                object : DataSource {
+                    override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {}
+                    override fun open(dataSpec: DataSpec): Long {
+                        // Call #1 for ds1 is directSource; call #2 is CacheDataSource upstream.
+                        return if (id == 2 && dataSpec.position == 500_000_000L) {
+                            cachedOpened++
+                            throw outOfRange
+                        } else {
+                            directOpened++
+                            2048L
+                        }
+                    }
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int = -1
+                    override fun getUri(): Uri? = remoteUri
+                    override fun close() {}
+                }
+            }
+        val ds1 = factory.createDataSource()
+        val openedLength = ds1.open(seekSpec)
+        assertEquals(2048L, openedLength)
+        assertEquals(1, directOpened)
+
+        // Second DataSource from the same factory must bypass cache immediately for the same URL
+        val ds2 = factory.createDataSource()
+        assertEquals(2048L, ds2.open(seekSpec))
+        assertEquals(2, directOpened)
+        // ds2 must never create a second cached upstream DataSource
+        assertEquals(0, cachedOpened)
+    }
 }
 

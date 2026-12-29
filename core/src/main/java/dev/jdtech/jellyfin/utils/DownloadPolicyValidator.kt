@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.StatFs
+import androidx.work.NetworkType
 import dev.jdtech.jellyfin.models.JellyxItem
 import dev.jdtech.jellyfin.models.JellyxSource
 import dev.jdtech.jellyfin.models.JellyxSourceType
@@ -38,6 +39,23 @@ object DownloadPolicyValidator {
 
         return DownloadPolicyResult.Allowed
     }
+
+    fun requiredStorageBytes(sourceSizeBytes: Long): Long =
+        sourceSizeBytes.coerceAtLeast(0L) + MIN_FREE_STORAGE_BYTES
+
+    fun hasRequiredFreeStorage(availableBytes: Long, sourceSizeBytes: Long): Boolean =
+        availableBytes >= requiredStorageBytes(sourceSizeBytes)
+
+    fun resolveNetworkType(
+        allowMetered: Boolean,
+        allowRoaming: Boolean,
+        forceWifiOnly: Boolean = false,
+    ): NetworkType =
+        when {
+            forceWifiOnly || !allowMetered -> NetworkType.UNMETERED
+            !allowRoaming -> NetworkType.NOT_ROAMING
+            else -> NetworkType.CONNECTED
+        }
 
     fun validateItem(item: JellyxItem): DownloadPolicyResult {
         if (!item.canDownload) {

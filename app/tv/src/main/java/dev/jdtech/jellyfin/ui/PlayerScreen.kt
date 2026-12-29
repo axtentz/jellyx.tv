@@ -22,7 +22,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,10 +33,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +70,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
@@ -90,6 +95,7 @@ import dev.jdtech.jellyfin.models.JellyxChannel
 import dev.jdtech.jellyfin.models.JellyxEpisode
 import dev.jdtech.jellyfin.models.JellyxItem
 import dev.jdtech.jellyfin.models.JellyxShow
+import dev.jdtech.jellyfin.player.core.domain.models.PlayerChapter
 import dev.jdtech.jellyfin.player.core.domain.models.Track
 import org.jellyfin.sdk.model.api.BaseItemKind
 import dev.jdtech.jellyfin.player.local.R as PlayerLocalR
@@ -103,7 +109,9 @@ import dev.jdtech.jellyfin.ui.components.player.VideoPlayerOverlay
 import dev.jdtech.jellyfin.ui.components.player.VideoPlayerSeeker
 import dev.jdtech.jellyfin.ui.components.player.VideoPlayerState
 import dev.jdtech.jellyfin.ui.components.player.rememberVideoPlayerState
+import dev.jdtech.jellyfin.ui.dialogs.VideoPlayerSpeedSelectorDialog
 import dev.jdtech.jellyfin.ui.dialogs.VideoPlayerTrackSelectorDialog
+import dev.jdtech.jellyfin.ui.dialogs.formatPlaybackSpeedLabel
 import dev.jdtech.jellyfin.utils.TvMediaKeyAction
 import dev.jdtech.jellyfin.utils.TvSeekKeyHelper
 import dev.jdtech.jellyfin.utils.handleDPadKeyEvents
@@ -199,17 +207,20 @@ fun PlayerScreen(
 
     val videoPlayerState = rememberVideoPlayerState()
     var activeTrackSelectorType by remember { mutableStateOf<Int?>(null) }
+    var showSpeedDialog by remember { mutableStateOf(false) }
     var showSyncPlayDialog by remember { mutableStateOf(false) }
     var showLiveChannelDrawer by remember { mutableStateOf(false) }
     var showEpisodesDrawer by remember { mutableStateOf(false) }
     var showStatsOverlay by remember { mutableStateOf(false) }
     var statsText by remember { mutableStateOf("") }
+    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var seekFeedbackDeltaSeconds by remember { mutableStateOf<Int?>(null) }
     var seekFeedbackTrigger by remember { mutableLongStateOf(0L) }
     var pendingSeekTargetMs by remember { mutableStateOf<Long?>(null) }
     var pendingSeekSetAtMs by remember { mutableLongStateOf(0L) }
     var pendingSeekCommitTrigger by remember { mutableLongStateOf(0L) }
     var hasUncommittedSeek by remember { mutableStateOf(false) }
+    var dismissedAutoNextItemId by remember { mutableStateOf<UUID?>(null) }
 
     BackHandler(enabled = showLiveChannelDrawer || showEpisodesDrawer) {
         showLiveChannelDrawer = false
@@ -231,10 +242,20 @@ fun PlayerScreen(
         if (pendingSeekCommitTrigger > 0L) {
             delay(260)
             if (hasUncommittedSeek) {
-                pendingSeekTargetMs?.let { target ->
-                    pendingSeekSetAtMs = SystemClock.elapsedRealtime()
-                    activePlayer.seekTo(target)
-                    viewModel.notifySyncPlaySeek(target)
+                val safeDuration =
+                    activePlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                val canSeek = activePlayer.isCurrentMediaItemSeekable && safeDuration > 0L
+                if (canSeek) {
+                    pendingSeekTargetMs?.let { target ->
+                        val clampedTarget = target.coerceIn(0L, safeDuration)
+                        pendingSeekSetAtMs = SystemClock.elapsedRealtime()
+                        activePlayer.seekTo(clampedTarget)
+                        viewModel.notifySyncPlaySeek(clampedTarget)
+                    }
+                } else {
+                    pendingSeekTargetMs = null
+                    pendingSeekSetAtMs = 0L
+                    seekFeedbackDeltaSeconds = null
                 }
                 hasUncommittedSeek = false
             }
@@ -257,11 +278,52 @@ fun PlayerScreen(
     }
 
     var currentPosition by remember { mutableLongStateOf(0L) }
+    var contentDurationMs by remember {
+        mutableLongStateOf(activePlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L)
+    }
+    var isCurrentSeekable by remember {
+        mutableStateOf(
+            activePlayer.isCurrentMediaItemSeekable &&
+                activePlayer.duration.let { it != C.TIME_UNSET && it > 0L }
+        )
+    }
+    var hasPreviousMediaItem by remember { mutableStateOf(activePlayer.hasPreviousMediaItem()) }
+    var hasNextMediaItem by remember { mutableStateOf(activePlayer.hasNextMediaItem()) }
     var isPlaying by remember { mutableStateOf(activePlayer.isPlaying) }
     var isPlayWhenReady by remember { mutableStateOf(activePlayer.playWhenReady) }
     var isBuffering by remember { mutableStateOf(false) }
     var bufferAheadSec by remember { mutableDoubleStateOf(0.0) }
     val playerBoxFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(uiState.currentItemId) {
+        if (dismissedAutoNextItemId != null && dismissedAutoNextItemId != uiState.currentItemId) {
+            dismissedAutoNextItemId = null
+        }
+    }
+
+    DisposableEffect(activePlayer) {
+        fun syncPlayerState() {
+            val safeDuration =
+                activePlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+            contentDurationMs = safeDuration
+            isCurrentSeekable = activePlayer.isCurrentMediaItemSeekable && safeDuration > 0L
+            hasPreviousMediaItem = activePlayer.hasPreviousMediaItem()
+            hasNextMediaItem = activePlayer.hasNextMediaItem()
+            isPlaying = activePlayer.isPlaying
+            isPlayWhenReady = activePlayer.playWhenReady
+            isBuffering = activePlayer.playbackState == Player.STATE_BUFFERING
+        }
+
+        syncPlayerState()
+        val listener =
+            object : Player.Listener {
+                override fun onEvents(player: Player, events: Player.Events) {
+                    syncPlayerState()
+                }
+            }
+        activePlayer.addListener(listener)
+        onDispose { activePlayer.removeListener(listener) }
+    }
 
     LaunchedEffect(uiState.isLiveTv, uiState.currentChannel?.id) {
         if (uiState.isLiveTv && uiState.currentChannel != null && !showLiveChannelDrawer) {
@@ -316,6 +378,12 @@ fun PlayerScreen(
                 pendingSeekSetAtMs = 0L
                 seekFeedbackDeltaSeconds = null
             }
+            val polledDuration =
+                activePlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+            contentDurationMs = polledDuration
+            isCurrentSeekable = activePlayer.isCurrentMediaItemSeekable && polledDuration > 0L
+            hasPreviousMediaItem = activePlayer.hasPreviousMediaItem()
+            hasNextMediaItem = activePlayer.hasNextMediaItem()
             isPlaying = activePlayer.isPlaying
             isPlayWhenReady = activePlayer.playWhenReady
             isBuffering = activePlayer.playbackState == Player.STATE_BUFFERING
@@ -330,19 +398,81 @@ fun PlayerScreen(
     }
 
     val segment = uiState.currentSegment
-    val durationMs = activePlayer.duration
+    val durationMs = contentDurationMs
     val remainingMs = if (durationMs > 0L) (durationMs - currentPosition).coerceAtLeast(0L) else 0L
+    val isAutoNextDismissedForCurrentItem =
+        uiState.currentItemId != null && dismissedAutoNextItemId == uiState.currentItemId
+    val canAdvanceNextEpisode = hasNextMediaItem || uiState.hasNextEpisode
     val showFallbackNextEpisode =
         segment == null &&
             !uiState.isLiveTv &&
             !uiState.playbackEnded &&
-            (activePlayer.hasNextMediaItem() || uiState.hasNextEpisode) &&
+            !isAutoNextDismissedForCurrentItem &&
+            canAdvanceNextEpisode &&
             durationMs > 0L &&
-            remainingMs in 1L..30_000L
+            remainingMs in 1L..PlayerViewModel.NEXT_EPISODE_FALLBACK_WINDOW_MS
+
+    val isNextEpisodeSegment =
+        segment != null &&
+            uiState.currentSkipButtonStringRes == PlayerLocalR.string.player_controls_next_episode
+    val isAutoNextPromptActive =
+        (showFallbackNextEpisode || isNextEpisodeSegment) &&
+            !isAutoNextDismissedForCurrentItem &&
+            activeTrackSelectorType == null &&
+            !showSpeedDialog &&
+            !showSyncPlayDialog &&
+            !showLiveChannelDrawer &&
+            !showEpisodesDrawer &&
+            !uiState.playbackEnded &&
+            uiState.concurrentSessionAlert == null &&
+            !uiState.isPlaybackBlockedByLimit
+
+    val triggerNextEpisode: () -> Unit = {
+        if (segment != null && isNextEpisodeSegment) {
+            viewModel.skipSegment(segment)
+        } else if (activePlayer.hasNextMediaItem()) {
+            activePlayer.seekToNextMediaItem()
+        } else {
+            val currentIdx =
+                uiState.seasonEpisodes.indexOfFirst { it.id == uiState.currentItemId }
+            val nextEp =
+                if (currentIdx >= 0) uiState.seasonEpisodes.getOrNull(currentIdx + 1) else null
+            if (nextEp != null) {
+                viewModel.switchToEpisode(nextEp.id)
+            }
+        }
+    }
+
+    var autoNextCountdownSeconds by remember { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(
+        isAutoNextPromptActive,
+        uiState.currentItemId,
+        isNextEpisodeSegment,
+        showFallbackNextEpisode,
+    ) {
+        if (!isAutoNextPromptActive) {
+            autoNextCountdownSeconds = null
+            return@LaunchedEffect
+        }
+        val totalSeconds = PlayerViewModel.NEXT_EPISODE_COUNTDOWN_SECONDS
+        for (sec in totalSeconds downTo 1) {
+            autoNextCountdownSeconds = sec
+            delay(1000L)
+        }
+        autoNextCountdownSeconds = 0
+        triggerNextEpisode()
+    }
+
+    BackHandler(enabled = isAutoNextPromptActive) {
+        dismissedAutoNextItemId = uiState.currentItemId
+        autoNextCountdownSeconds = null
+    }
 
     LaunchedEffect(uiState.isPlaybackBlockedByLimit) {
         if (uiState.isPlaybackBlockedByLimit) {
             activeTrackSelectorType = null
+            showSpeedDialog = false
             showSyncPlayDialog = false
             showLiveChannelDrawer = false
             showEpisodesDrawer = false
@@ -353,6 +483,7 @@ fun PlayerScreen(
     LaunchedEffect(
         videoPlayerState.controlsVisible,
         activeTrackSelectorType,
+        showSpeedDialog,
         showSyncPlayDialog,
         showLiveChannelDrawer,
         showEpisodesDrawer,
@@ -369,7 +500,7 @@ fun PlayerScreen(
                 uiState.concurrentSessionAlert?.isConcurrentStreamBlock == true
         ) {
             videoPlayerState.hideControls()
-        } else if (activeTrackSelectorType != null || showSyncPlayDialog) {
+        } else if (activeTrackSelectorType != null || showSpeedDialog || showSyncPlayDialog) {
             videoPlayerState.showControls(seconds = Int.MAX_VALUE)
         } else if (videoPlayerState.controlsVisible && isPlayWhenReady) {
             videoPlayerState.showControls()
@@ -378,6 +509,7 @@ fun PlayerScreen(
                 !showLiveChannelDrawer &&
                 !showEpisodesDrawer &&
                 activeTrackSelectorType == null &&
+                !showSpeedDialog &&
                 !showSyncPlayDialog &&
                 !uiState.playbackEnded &&
                 uiState.currentSegment == null &&
@@ -392,7 +524,8 @@ fun PlayerScreen(
     }
 
     fun performIncrementalSeek(direction: Int, repeatCount: Int) {
-        if (!activePlayer.isCurrentMediaItemSeekable) return
+        val duration = activePlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        if (!isCurrentSeekable || !activePlayer.isCurrentMediaItemSeekable || duration <= 0L) return
         val rawCurrentPos = activePlayer.currentPosition
         val basePos =
             pendingSeekTargetMs
@@ -400,7 +533,6 @@ fun PlayerScreen(
                 ?: currentPosition.takeIf { it >= 0L }
                 ?: return
         val stepMs = TvSeekKeyHelper.computeSeekStepMs(repeatCount)
-        val duration = activePlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
         val targetMs =
             TvSeekKeyHelper.computeNextSeekPosition(
                 basePositionMs = basePos,
@@ -477,6 +609,7 @@ fun PlayerScreen(
                         showLiveChannelDrawer ||
                             showEpisodesDrawer ||
                             activeTrackSelectorType != null ||
+                            showSpeedDialog ||
                             showSyncPlayDialog ||
                             uiState.playbackEnded ||
                             uiState.concurrentSessionAlert != null ||
@@ -583,10 +716,21 @@ fun PlayerScreen(
                                 TvMediaKeyAction.SEEK_FORWARD -> {
                                     if (!uiState.isLiveTv) {
                                         if (hasUncommittedSeek) {
-                                            pendingSeekTargetMs?.let { target ->
-                                                pendingSeekSetAtMs = SystemClock.elapsedRealtime()
-                                                activePlayer.seekTo(target)
-                                                viewModel.notifySyncPlaySeek(target)
+                                            val safeDuration =
+                                                activePlayer.duration.takeIf {
+                                                    it != C.TIME_UNSET && it > 0L
+                                                } ?: 0L
+                                            if (
+                                                activePlayer.isCurrentMediaItemSeekable &&
+                                                    safeDuration > 0L
+                                            ) {
+                                                pendingSeekTargetMs?.let { target ->
+                                                    val clamped = target.coerceIn(0L, safeDuration)
+                                                    pendingSeekSetAtMs =
+                                                        SystemClock.elapsedRealtime()
+                                                    activePlayer.seekTo(clamped)
+                                                    viewModel.notifySyncPlaySeek(clamped)
+                                                }
                                             }
                                             hasUncommittedSeek = false
                                         }
@@ -598,10 +742,21 @@ fun PlayerScreen(
                                 TvMediaKeyAction.DPAD_LEFT -> {
                                     if (!videoPlayerState.controlsVisible) {
                                         if (!uiState.isLiveTv && hasUncommittedSeek) {
-                                            pendingSeekTargetMs?.let { target ->
-                                                pendingSeekSetAtMs = SystemClock.elapsedRealtime()
-                                                activePlayer.seekTo(target)
-                                                viewModel.notifySyncPlaySeek(target)
+                                            val safeDuration =
+                                                activePlayer.duration.takeIf {
+                                                    it != C.TIME_UNSET && it > 0L
+                                                } ?: 0L
+                                            if (
+                                                activePlayer.isCurrentMediaItemSeekable &&
+                                                    safeDuration > 0L
+                                            ) {
+                                                pendingSeekTargetMs?.let { target ->
+                                                    val clamped = target.coerceIn(0L, safeDuration)
+                                                    pendingSeekSetAtMs =
+                                                        SystemClock.elapsedRealtime()
+                                                    activePlayer.seekTo(clamped)
+                                                    viewModel.notifySyncPlaySeek(clamped)
+                                                }
                                             }
                                             hasUncommittedSeek = false
                                         }
@@ -613,10 +768,21 @@ fun PlayerScreen(
                                 TvMediaKeyAction.DPAD_RIGHT -> {
                                     if (!videoPlayerState.controlsVisible && !uiState.isLiveTv) {
                                         if (hasUncommittedSeek) {
-                                            pendingSeekTargetMs?.let { target ->
-                                                pendingSeekSetAtMs = SystemClock.elapsedRealtime()
-                                                activePlayer.seekTo(target)
-                                                viewModel.notifySyncPlaySeek(target)
+                                            val safeDuration =
+                                                activePlayer.duration.takeIf {
+                                                    it != C.TIME_UNSET && it > 0L
+                                                } ?: 0L
+                                            if (
+                                                activePlayer.isCurrentMediaItemSeekable &&
+                                                    safeDuration > 0L
+                                            ) {
+                                                pendingSeekTargetMs?.let { target ->
+                                                    val clamped = target.coerceIn(0L, safeDuration)
+                                                    pendingSeekSetAtMs =
+                                                        SystemClock.elapsedRealtime()
+                                                    activePlayer.seekTo(clamped)
+                                                    viewModel.notifySyncPlaySeek(clamped)
+                                                }
                                             }
                                             hasUncommittedSeek = false
                                         }
@@ -692,6 +858,9 @@ fun PlayerScreen(
                     pendingReleasePlayer = null
                     it.player = activePlayer
                 }
+                if (it.resizeMode != resizeMode) {
+                    it.resizeMode = resizeMode
+                }
                 when (lifecycle) {
                     Lifecycle.Event.ON_PAUSE -> {
                         it.onPause()
@@ -723,6 +892,13 @@ fun PlayerScreen(
                     title = uiState.currentItemTitle,
                     isPlaying = isPlaying,
                     contentCurrentPosition = currentPosition,
+                    contentDurationMs = contentDurationMs,
+                    isSeekable = isCurrentSeekable,
+                    chapters = uiState.currentChapters,
+                    playbackSpeed = uiState.playbackSpeed,
+                    resizeMode = resizeMode,
+                    hasPreviousEpisode = hasPreviousMediaItem,
+                    hasNextEpisode = canAdvanceNextEpisode,
                     player = activePlayer,
                     state = videoPlayerState,
                     focusRequester = focusRequester,
@@ -734,6 +910,23 @@ fun PlayerScreen(
                     },
                     onSelectAudioTrack = { activeTrackSelectorType = C.TRACK_TYPE_AUDIO },
                     onSelectSubtitleTrack = { activeTrackSelectorType = C.TRACK_TYPE_TEXT },
+                    onOpenSpeedSelector = { showSpeedDialog = true },
+                    onCycleResizeMode = {
+                        resizeMode =
+                            when (resizeMode) {
+                                AspectRatioFrameLayout.RESIZE_MODE_FIT ->
+                                    AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                AspectRatioFrameLayout.RESIZE_MODE_FILL ->
+                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            }
+                    },
+                    onPreviousEpisode = {
+                        if (activePlayer.hasPreviousMediaItem()) {
+                            activePlayer.seekToPreviousMediaItem()
+                        }
+                    },
+                    onNextEpisode = triggerNextEpisode,
                     isFavorite = uiState.isCurrentItemFavorite,
                     onToggleFavorite = { viewModel.toggleCurrentItemFavorite() },
                     onOpenSyncPlay = {
@@ -755,6 +948,8 @@ fun PlayerScreen(
                         videoPlayerState.hideControls()
                         showLiveChannelDrawer = true
                     },
+                    onPreviousChannel = { viewModel.switchChannel(-1) },
+                    onNextChannel = { viewModel.switchChannel(1) },
                     onReconnectLive = { viewModel.reconnectCurrentChannel(delayMs = 0L) },
                     hasSeasonNavigation = uiState.currentSeasonId != null,
                     hasEpisodesDrawer = uiState.seasonEpisodes.isNotEmpty(),
@@ -857,6 +1052,7 @@ fun PlayerScreen(
         if (
             (segment != null || showFallbackNextEpisode) &&
                 activeTrackSelectorType == null &&
+                !showSpeedDialog &&
                 !showLiveChannelDrawer &&
                 !showEpisodesDrawer &&
                 !uiState.playbackEnded &&
@@ -864,21 +1060,18 @@ fun PlayerScreen(
                 !uiState.isPlaybackBlockedByLimit
         ) {
             val skipButtonFocusRequester = remember { FocusRequester() }
-            val isNextEpisode =
-                showFallbackNextEpisode ||
-                    uiState.currentSkipButtonStringRes ==
-                        PlayerLocalR.string.player_controls_next_episode
-            val remainingSeconds =
-                if (isNextEpisode && durationMs > 0L) {
-                    (remainingMs / 1000L).toInt()
-                } else {
-                    null
-                }
+            val isNextEpisode = showFallbackNextEpisode || isNextEpisodeSegment
             val skipLabelRes =
                 if (showFallbackNextEpisode) {
                     PlayerLocalR.string.player_controls_next_episode
                 } else {
                     uiState.currentSkipButtonStringRes
+                }
+            val displayCountdown =
+                if (isNextEpisode && !isAutoNextDismissedForCurrentItem) {
+                    autoNextCountdownSeconds
+                } else {
+                    null
                 }
 
             Box(
@@ -890,20 +1083,29 @@ fun PlayerScreen(
             ) {
                 SkipButton(
                     stringRes = skipLabelRes,
-                    countdownSeconds = remainingSeconds,
+                    countdownSeconds = displayCountdown,
                     onClick = {
-                        if (segment != null) {
+                        if (isNextEpisode) {
+                            triggerNextEpisode()
+                        } else if (segment != null) {
                             viewModel.skipSegment(segment)
-                        } else {
-                            activePlayer.seekToNextMediaItem()
                         }
                     },
+                    onCancel =
+                        if (isNextEpisode && !isAutoNextDismissedForCurrentItem) {
+                            {
+                                dismissedAutoNextItemId = uiState.currentItemId
+                                autoNextCountdownSeconds = null
+                            }
+                        } else {
+                            null
+                        },
                     skipButtonFocusRequester = skipButtonFocusRequester,
                 )
             }
 
             LaunchedEffect(segment, showFallbackNextEpisode, videoPlayerState.controlsVisible) {
-                if (!videoPlayerState.controlsVisible && activeTrackSelectorType == null) {
+                if (!videoPlayerState.controlsVisible && activeTrackSelectorType == null && !showSpeedDialog) {
                     runCatching { skipButtonFocusRequester.requestFocus() }
                 }
             }
@@ -938,6 +1140,18 @@ fun PlayerScreen(
                 onTrackSelected = { trackId ->
                     viewModel.switchToTrack(trackType, trackId)
                     activeTrackSelectorType = null
+                },
+            )
+        }
+    }
+
+    if (showSpeedDialog) {
+        Dialog(onDismissRequest = { showSpeedDialog = false }) {
+            VideoPlayerSpeedSelectorDialog(
+                currentSpeed = uiState.playbackSpeed,
+                onSpeedSelected = { speed ->
+                    viewModel.selectSpeed(speed)
+                    showSpeedDialog = false
                 },
             )
         }
@@ -1032,12 +1246,23 @@ fun VideoPlayerControls(
     title: String,
     isPlaying: Boolean,
     contentCurrentPosition: Long,
+    contentDurationMs: Long,
+    isSeekable: Boolean,
+    chapters: List<PlayerChapter>,
+    playbackSpeed: Float,
+    resizeMode: Int,
+    hasPreviousEpisode: Boolean,
+    hasNextEpisode: Boolean,
     player: Player,
     state: VideoPlayerState,
     focusRequester: FocusRequester,
     onToggleStats: () -> Unit,
     onSelectAudioTrack: () -> Unit,
     onSelectSubtitleTrack: () -> Unit,
+    onOpenSpeedSelector: () -> Unit,
+    onCycleResizeMode: () -> Unit,
+    onPreviousEpisode: () -> Unit,
+    onNextEpisode: () -> Unit,
     isFavorite: Boolean,
     onToggleFavorite: () -> Unit,
     onOpenSyncPlay: () -> Unit,
@@ -1048,6 +1273,8 @@ fun VideoPlayerControls(
     epgNowEpochSec: Long = 0L,
     bufferAheadSec: Double = 0.0,
     onOpenChannelDrawer: () -> Unit = {},
+    onPreviousChannel: () -> Unit = {},
+    onNextChannel: () -> Unit = {},
     onReconnectLive: () -> Unit = {},
     hasSeasonNavigation: Boolean = false,
     hasEpisodesDrawer: Boolean = false,
@@ -1070,6 +1297,8 @@ fun VideoPlayerControls(
         } else {
             null
         }
+    val safeDurationMs = contentDurationMs.coerceAtLeast(0L)
+    val canSeek = isSeekable && safeDurationMs > 0L
 
     VideoPlayerControlsLayout(
         mediaTitle = { VideoPlayerMediaTitle(title = title, subtitle = subtitleText) },
@@ -1091,21 +1320,44 @@ fun VideoPlayerControls(
                     isPlaying = isPlaying,
                     onPlayPauseToggle = onPlayPauseToggle,
                     onSeek = { fraction ->
-                        val durationMs = player.duration
-                        if (durationMs != C.TIME_UNSET && durationMs > 0L) {
+                        val liveDuration =
+                            player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+                                ?: safeDurationMs
+                        if (canSeek && player.isCurrentMediaItemSeekable && liveDuration > 0L) {
                             val targetMs =
-                                (durationMs * fraction).toLong().coerceIn(0L, durationMs)
+                                (liveDuration * fraction).toLong().coerceIn(0L, liveDuration)
                             player.seekTo(targetMs)
                             onSeekSync(targetMs)
                         }
                     },
                     contentProgress = contentCurrentPosition.milliseconds,
-                    contentDuration = player.duration.milliseconds,
+                    contentDuration = safeDurationMs.milliseconds,
+                    isSeekable = canSeek,
+                    chapters = chapters,
                 )
             }
         },
         mediaActions = {
-            Row(horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacings.medium)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacings.medium),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!isLiveTv && hasPreviousEpisode) {
+                    VideoPlayerMediaButton(
+                        icon = painterResource(id = R.drawable.ic_skip_back),
+                        state = state,
+                        isPlaying = isPlaying,
+                        onClick = onPreviousEpisode,
+                    )
+                }
+                if (!isLiveTv && hasNextEpisode) {
+                    VideoPlayerMediaButton(
+                        icon = painterResource(id = R.drawable.ic_skip_forward),
+                        state = state,
+                        isPlaying = isPlaying,
+                        onClick = onNextEpisode,
+                    )
+                }
                 VideoPlayerMediaButton(
                     icon = painterResource(id = R.drawable.ic_info),
                     state = state,
@@ -1114,6 +1366,38 @@ fun VideoPlayerControls(
                     onClick = onToggleStats,
                 )
                 if (isLiveTv) {
+                    Button(
+                        onClick = onPreviousChannel,
+                        colors =
+                            ButtonDefaults.colors(
+                                containerColor = Color.White.copy(alpha = 0.14f),
+                                contentColor = Color.White,
+                                focusedContainerColor = MaterialTheme.colorScheme.inverseSurface,
+                                focusedContentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                            ),
+                    ) {
+                        Text(
+                            text = "CH-",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Button(
+                        onClick = onNextChannel,
+                        colors =
+                            ButtonDefaults.colors(
+                                containerColor = Color.White.copy(alpha = 0.14f),
+                                contentColor = Color.White,
+                                focusedContainerColor = MaterialTheme.colorScheme.inverseSurface,
+                                focusedContentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                            ),
+                    ) {
+                        Text(
+                            text = "CH+",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                     VideoPlayerMediaButton(
                         icon = painterResource(id = R.drawable.ic_tv),
                         state = state,
@@ -1139,6 +1423,51 @@ fun VideoPlayerControls(
                     isPlaying = isPlaying,
                     onClick = onSelectSubtitleTrack,
                 )
+                if (!isLiveTv) {
+                    Box {
+                        VideoPlayerMediaButton(
+                            icon = painterResource(id = R.drawable.ic_gauge),
+                            state = state,
+                            isPlaying = isPlaying,
+                            onClick = onOpenSpeedSelector,
+                        )
+                        if (kotlin.math.abs(playbackSpeed - 1f) >= 0.01f) {
+                            Text(
+                                text = formatPlaybackSpeedLabel(playbackSpeed),
+                                color = Color.White,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier =
+                                    Modifier.align(Alignment.TopEnd)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(MaterialTheme.colorScheme.primary)
+                                        .padding(horizontal = 3.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                }
+                val resizeLabel =
+                    when (resizeMode) {
+                        AspectRatioFrameLayout.RESIZE_MODE_FILL -> "FILL"
+                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "ZOOM"
+                        else -> "FIT"
+                    }
+                Button(
+                    onClick = onCycleResizeMode,
+                    colors =
+                        ButtonDefaults.colors(
+                            containerColor = Color.White.copy(alpha = 0.14f),
+                            contentColor = Color.White,
+                            focusedContainerColor = MaterialTheme.colorScheme.inverseSurface,
+                            focusedContentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                        ),
+                ) {
+                    Text(
+                        text = resizeLabel,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
                 VideoPlayerMediaButton(
                     icon =
                         painterResource(
@@ -1465,8 +1794,37 @@ private fun LiveChannelDrawerOverlay(
             Instant.ofEpochSecond(epgNowEpochSec).atZone(ZoneId.systemDefault()).toLocalDateTime()
         }
 
-    LaunchedEffect(channels) {
-        runCatching { firstFocusRequester.requestFocus() }
+    var selectedFilter by remember { mutableStateOf("__all__") }
+    val categories =
+        remember(channels) {
+            channels.map { it.group.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+        }
+    val filterOptions =
+        remember(categories) {
+            buildList {
+                add("__all__" to "Todos")
+                add("__favorites__" to "Favoritos")
+                categories.forEach { category -> add(category to category) }
+            }
+        }
+    val filteredChannels =
+        remember(channels, selectedFilter) {
+            when (selectedFilter) {
+                "__all__" -> channels
+                "__favorites__" -> channels.filter { it.favorite }
+                else -> channels.filter { it.group.trim().equals(selectedFilter, ignoreCase = true) }
+            }
+        }
+    val currentIndex = filteredChannels.indexOfFirst { it.id == currentChannelId }
+    val targetScrollIndex = if (currentIndex >= 0) (currentIndex - 2).coerceAtLeast(0) else 0
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = targetScrollIndex)
+
+    LaunchedEffect(currentChannelId, selectedFilter) {
+        if (filteredChannels.isNotEmpty()) {
+            listState.scrollToItem(targetScrollIndex)
+            withFrameNanos {}
+            runCatching { firstFocusRequester.requestFocus() }
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize().zIndex(3f)) {
@@ -1486,7 +1844,7 @@ private fun LiveChannelDrawerOverlay(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "📺 Canales en Vivo (${channels.size})",
+                    text = "📺 Canales en Vivo (${filteredChannels.size})",
                     color = Color.White,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
@@ -1503,152 +1861,256 @@ private fun LiveChannelDrawerOverlay(
                 }
             }
 
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.weight(1f).fillMaxWidth(),
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                itemsIndexed(channels, key = { _, ch -> ch.id }) { index, channel ->
-                    val isCurrent = channel.id == currentChannelId
-                    val program = channel.currentProgram
-                    val progress =
-                        computeProgramProgress(
-                            start = program?.startDate,
-                            end = program?.endDate,
-                            now = nowDateTime,
-                        )
-                    val shouldRequestFocus =
-                        isCurrent || (currentChannelId == null && index == 0)
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Surface(
-                            onClick = { onSelectChannel(channel) },
-                            colors =
-                                ClickableSurfaceDefaults.colors(
-                                    containerColor =
-                                        if (isCurrent) Color(0xFF23324D) else Color(0xFF161C28),
-                                    focusedContainerColor = MaterialTheme.colorScheme.inverseSurface,
-                                    contentColor = Color.White,
-                                    focusedContentColor = MaterialTheme.colorScheme.inverseOnSurface,
-                                ),
-                            border =
-                                ClickableSurfaceDefaults.border(
-                                    border =
-                                        if (isCurrent) {
-                                            Border(
-                                                BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
-                                                shape = RoundedCornerShape(8.dp),
-                                            )
-                                        } else {
-                                            Border.None
-                                        },
-                                    focusedBorder =
+                items(filterOptions, key = { it.first }) { (key, label) ->
+                    val isSelected = selectedFilter == key
+                    Surface(
+                        onClick = { selectedFilter = key },
+                        colors =
+                            ClickableSurfaceDefaults.colors(
+                                containerColor =
+                                    if (isSelected) MaterialTheme.colorScheme.primary
+                                    else Color(0xFF1F2736),
+                                focusedContainerColor = MaterialTheme.colorScheme.inverseSurface,
+                                contentColor =
+                                    if (isSelected) MaterialTheme.colorScheme.onPrimary
+                                    else Color.White,
+                                focusedContentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                            ),
+                        border =
+                            ClickableSurfaceDefaults.border(
+                                border =
+                                    if (isSelected) {
                                         Border(
-                                            BorderStroke(2.dp, MaterialTheme.colorScheme.primary),
-                                            shape = RoundedCornerShape(8.dp),
-                                        ),
-                                ),
-                            shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
-                            modifier =
-                                if (shouldRequestFocus) {
-                                    Modifier.weight(1f).focusRequester(firstFocusRequester)
-                                } else {
-                                    Modifier.weight(1f)
-                                },
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth().padding(8.dp),
-                            ) {
-                                Box(
-                                    modifier =
-                                        Modifier.size(width = 38.dp, height = 28.dp)
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(Color(0xFF10141C)),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    val imageUri = channel.images.primary ?: channel.images.backdrop
-                                    if (imageUri != null) {
-                                        AsyncImage(
-                                            model = imageUri,
-                                            contentDescription = channel.displayName,
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize().padding(2.dp),
+                                            BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                                            shape = RoundedCornerShape(16.dp),
                                         )
                                     } else {
-                                        Icon(
-                                            painter = painterResource(id = R.drawable.ic_tv),
-                                            contentDescription = channel.displayName,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    val favPrefix = if (channel.favorite) "⭐ " else ""
-                                    val numberPrefix =
-                                        channel.channelNumber?.takeIf { it.isNotBlank() }?.let {
-                                            "$it · "
-                                        } ?: ""
-                                    Text(
-                                        text = "$favPrefix$numberPrefix${channel.displayName}",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    val programLine =
-                                        if (program != null) {
-                                            val s = program.startDate?.format(timeFormatter)
-                                            val e = program.endDate?.format(timeFormatter)
-                                            if (s != null && e != null) "$s-$e · ${program.name}"
-                                            else if (e != null) "Hasta $e · ${program.name}"
-                                            else program.name
+                                        Border.None
+                                    },
+                                focusedBorder =
+                                    Border(
+                                        BorderStroke(2.dp, MaterialTheme.colorScheme.primary),
+                                        shape = RoundedCornerShape(16.dp),
+                                    ),
+                            ),
+                        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(16.dp)),
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+            }
+
+            if (filteredChannels.isEmpty()) {
+                Box(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "No hay canales en este filtro",
+                        color = Color.White.copy(alpha = 0.7f),
+                        fontSize = 13.sp,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) {
+                    itemsIndexed(filteredChannels, key = { _, ch -> ch.id }) { index, channel ->
+                        val isCurrent = channel.id == currentChannelId
+                        val program = channel.currentProgram
+                        val progress =
+                            computeProgramProgress(
+                                start = program?.startDate,
+                                end = program?.endDate,
+                                now = nowDateTime,
+                            )
+                        val shouldRequestFocus = isCurrent || (currentIndex < 0 && index == 0)
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Surface(
+                                onClick = { onSelectChannel(channel) },
+                                colors =
+                                    ClickableSurfaceDefaults.colors(
+                                        containerColor =
+                                            if (isCurrent) {
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
+                                            } else {
+                                                Color(0xFF161C28)
+                                            },
+                                        focusedContainerColor =
+                                            MaterialTheme.colorScheme.inverseSurface,
+                                        contentColor = Color.White,
+                                        focusedContentColor =
+                                            MaterialTheme.colorScheme.inverseOnSurface,
+                                    ),
+                                border =
+                                    ClickableSurfaceDefaults.border(
+                                        border =
+                                            if (isCurrent) {
+                                                Border(
+                                                    BorderStroke(
+                                                        1.5.dp,
+                                                        MaterialTheme.colorScheme.primary,
+                                                    ),
+                                                    shape = RoundedCornerShape(8.dp),
+                                                )
+                                            } else {
+                                                Border.None
+                                            },
+                                        focusedBorder =
+                                            Border(
+                                                BorderStroke(
+                                                    2.dp,
+                                                    MaterialTheme.colorScheme.primary,
+                                                ),
+                                                shape = RoundedCornerShape(8.dp),
+                                            ),
+                                    ),
+                                shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+                                modifier =
+                                    if (shouldRequestFocus) {
+                                        Modifier.weight(1f).focusRequester(firstFocusRequester)
+                                    } else {
+                                        Modifier.weight(1f)
+                                    },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                ) {
+                                    Box(
+                                        modifier =
+                                            Modifier.size(width = 38.dp, height = 28.dp)
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(Color(0xFF10141C)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        val imageUri =
+                                            channel.images.primary ?: channel.images.backdrop
+                                        if (imageUri != null) {
+                                            AsyncImage(
+                                                model = imageUri,
+                                                contentDescription = channel.displayName,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.fillMaxSize().padding(2.dp),
+                                            )
                                         } else {
-                                            "En vivo"
+                                            Icon(
+                                                painter = painterResource(id = R.drawable.ic_tv),
+                                                contentDescription = channel.displayName,
+                                                modifier = Modifier.size(16.dp),
+                                            )
                                         }
-                                    Text(
-                                        text = programLine,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (progress != null) {
-                                        Spacer(modifier = Modifier.height(3.dp))
-                                        Box(
-                                            modifier =
-                                                Modifier.fillMaxWidth()
-                                                    .height(2.5.dp)
-                                                    .clip(RoundedCornerShape(2.dp))
-                                                    .background(Color.Gray.copy(alpha = 0.35f))
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.fillMaxWidth(),
                                         ) {
+                                            val favPrefix = if (channel.favorite) "⭐ " else ""
+                                            val numberPrefix =
+                                                channel.channelNumber
+                                                    ?.takeIf { it.isNotBlank() }
+                                                    ?.let { "$it · " } ?: ""
+                                            Text(
+                                                text = "$favPrefix$numberPrefix${channel.displayName}",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (isCurrent) {
+                                                Text(
+                                                    text = "En vivo",
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.onPrimary,
+                                                    modifier =
+                                                        Modifier.clip(RoundedCornerShape(4.dp))
+                                                            .background(
+                                                                MaterialTheme.colorScheme.primary
+                                                            )
+                                                            .padding(
+                                                                horizontal = 5.dp,
+                                                                vertical = 1.dp,
+                                                            ),
+                                                )
+                                            }
+                                        }
+                                        val programLine =
+                                            if (program != null) {
+                                                val s = program.startDate?.format(timeFormatter)
+                                                val e = program.endDate?.format(timeFormatter)
+                                                if (s != null && e != null) "$s-$e · ${program.name}"
+                                                else if (e != null) "Hasta $e · ${program.name}"
+                                                else program.name
+                                            } else {
+                                                "En vivo"
+                                            }
+                                        Text(
+                                            text = programLine,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (progress != null) {
+                                            Spacer(modifier = Modifier.height(3.dp))
                                             Box(
                                                 modifier =
-                                                    Modifier.fillMaxWidth(progress.coerceAtLeast(0.03f))
-                                                        .fillMaxHeight()
-                                                        .background(MaterialTheme.colorScheme.primary)
-                                            )
+                                                    Modifier.fillMaxWidth()
+                                                        .height(2.5.dp)
+                                                        .clip(RoundedCornerShape(2.dp))
+                                                        .background(Color.Gray.copy(alpha = 0.35f))
+                                            ) {
+                                                Box(
+                                                    modifier =
+                                                        Modifier.fillMaxWidth(
+                                                                progress.coerceAtLeast(0.03f)
+                                                            )
+                                                            .fillMaxHeight()
+                                                            .background(
+                                                                MaterialTheme.colorScheme.primary
+                                                            )
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        IconButton(onClick = { onToggleFavorite(channel) }) {
-                            Icon(
-                                painter =
-                                    painterResource(
-                                        id =
-                                            if (channel.favorite) R.drawable.ic_heart_filled
-                                            else R.drawable.ic_heart
-                                    ),
-                                contentDescription = null,
-                                tint =
-                                    if (channel.favorite) MaterialTheme.colorScheme.primary
-                                    else Color.White.copy(alpha = 0.7f),
-                            )
+                            IconButton(onClick = { onToggleFavorite(channel) }) {
+                                Icon(
+                                    painter =
+                                        painterResource(
+                                            id =
+                                                if (channel.favorite) R.drawable.ic_heart_filled
+                                                else R.drawable.ic_heart
+                                        ),
+                                    contentDescription = null,
+                                    tint =
+                                        if (channel.favorite) MaterialTheme.colorScheme.primary
+                                        else Color.White.copy(alpha = 0.7f),
+                                )
+                            }
                         }
                     }
                 }
@@ -1667,9 +2129,16 @@ private fun EpisodeSelectorDrawerOverlay(
     onClose: () -> Unit,
 ) {
     val firstFocusRequester = remember { FocusRequester() }
+    val currentIndex = episodes.indexOfFirst { it.id == currentEpisodeId }
+    val targetScrollIndex = if (currentIndex >= 0) (currentIndex - 2).coerceAtLeast(0) else 0
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = targetScrollIndex)
 
     LaunchedEffect(episodes, currentEpisodeId) {
-        runCatching { firstFocusRequester.requestFocus() }
+        if (episodes.isNotEmpty()) {
+            listState.scrollToItem(targetScrollIndex)
+            withFrameNanos {}
+            runCatching { firstFocusRequester.requestFocus() }
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize().zIndex(3f)) {
@@ -1721,20 +2190,24 @@ private fun EpisodeSelectorDrawerOverlay(
             }
 
             LazyColumn(
+                state = listState,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
                 itemsIndexed(episodes, key = { _, ep -> ep.id }) { index, episode ->
                     val isCurrent = episode.id == currentEpisodeId
-                    val shouldRequestFocus =
-                        isCurrent || (currentEpisodeId == null && index == 0)
+                    val shouldRequestFocus = isCurrent || (currentIndex < 0 && index == 0)
 
                     Surface(
                         onClick = { onSelectEpisode(episode) },
                         colors =
                             ClickableSurfaceDefaults.colors(
                                 containerColor =
-                                    if (isCurrent) Color(0xFF23324D) else Color(0xFF161C28),
+                                    if (isCurrent) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
+                                    } else {
+                                        Color(0xFF161C28)
+                                    },
                                 focusedContainerColor = MaterialTheme.colorScheme.inverseSurface,
                                 contentColor = Color.White,
                                 focusedContentColor = MaterialTheme.colorScheme.inverseOnSurface,
@@ -1744,7 +2217,7 @@ private fun EpisodeSelectorDrawerOverlay(
                                 border =
                                     if (isCurrent) {
                                         Border(
-                                            BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                                            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
                                             shape = RoundedCornerShape(8.dp),
                                         )
                                     } else {
@@ -1796,13 +2269,32 @@ private fun EpisodeSelectorDrawerOverlay(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Text(
-                                    text = "S${episode.parentIndexNumber}:E${episode.indexNumber} · ${episode.name}",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = "S${episode.parentIndexNumber}:E${episode.indexNumber} · ${episode.name}",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (isCurrent) {
+                                        Text(
+                                            text = "Reproduciendo",
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            modifier =
+                                                Modifier.clip(RoundedCornerShape(4.dp))
+                                                    .background(MaterialTheme.colorScheme.primary)
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        )
+                                    }
+                                }
                                 if (episode.overview.isNotBlank()) {
                                     Text(
                                         text = episode.overview,
@@ -1941,32 +2433,52 @@ private fun SkipButton(
     stringRes: Int,
     countdownSeconds: Int? = null,
     onClick: () -> Unit,
+    onCancel: (() -> Unit)? = null,
     skipButtonFocusRequester: FocusRequester,
 ) {
     Box(
         modifier = Modifier.fillMaxSize().padding(MaterialTheme.spacings.large).zIndex(1f),
         contentAlignment = Alignment.BottomEnd,
     ) {
-        Button(
-            onClick = onClick,
-            modifier = Modifier.focusRequester(skipButtonFocusRequester),
-            glow =
-                ButtonDefaults.glow(
-                    focusedGlow = Glow(elevationColor = Color.Gray, elevation = 20.dp)
-                ),
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                painter = painterResource(id = R.drawable.ic_skip_forward),
-                contentDescription = null,
-            )
-            Spacer(Modifier.size(ButtonDefaults.IconSpacing))
-            val label =
-                if (countdownSeconds != null) {
-                    "${stringResource(stringRes)} (${countdownSeconds}s)"
-                } else {
-                    stringResource(stringRes)
+            if (onCancel != null) {
+                Button(
+                    onClick = onCancel,
+                    colors =
+                        ButtonDefaults.colors(
+                            containerColor = Color(0xCC1F2736),
+                            contentColor = Color.White,
+                            focusedContainerColor = MaterialTheme.colorScheme.inverseSurface,
+                            focusedContentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                        ),
+                ) {
+                    Text(text = "Cancelar")
                 }
-            Text(text = label, color = Color.Black)
+            }
+            Button(
+                onClick = onClick,
+                modifier = Modifier.focusRequester(skipButtonFocusRequester),
+                glow =
+                    ButtonDefaults.glow(
+                        focusedGlow = Glow(elevationColor = Color.Gray, elevation = 20.dp)
+                    ),
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_skip_forward),
+                    contentDescription = null,
+                )
+                Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+                val label =
+                    if (countdownSeconds != null) {
+                        "${stringResource(stringRes)} (${countdownSeconds}s)"
+                    } else {
+                        stringResource(stringRes)
+                    }
+                Text(text = label, color = Color.Black)
+            }
         }
     }
 }

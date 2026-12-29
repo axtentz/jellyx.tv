@@ -21,6 +21,7 @@ import javax.inject.Inject
 import org.jellyfin.sdk.model.api.BaseItemKind
 import org.jellyfin.sdk.model.api.ItemFields
 import org.jellyfin.sdk.model.api.MediaStreamType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -34,6 +35,7 @@ internal constructor(
     private var startItem: JellyxItem? = null
     private var items: List<JellyxItem> = emptyList()
     private val playerItems: MutableList<PlayerItem> = mutableListOf()
+    private var isOfflineMode: Boolean = false
     var currentItemIndex: Int = 0
 
     suspend fun getInitialItem(
@@ -43,11 +45,14 @@ internal constructor(
         startFromBeginning: Boolean = false,
     ): PlayerItem? {
         Timber.d("Retrieving initial player item")
+        isOfflineMode = false
 
         val initialItem =
             when (itemKind) {
                 BaseItemKind.MOVIE -> {
-                    val movie = repository.getLocalMovie(itemId) ?: repository.getMovie(itemId)
+                    val localMovie = repository.getLocalMovie(itemId)
+                    isOfflineMode = localMovie != null
+                    val movie = localMovie ?: repository.getMovie(itemId)
 
                     items = listOf(movie)
                     movie
@@ -107,12 +112,14 @@ internal constructor(
                 BaseItemKind.EPISODE -> {
                     val localEpisode = repository.getLocalEpisode(itemId)
                     if (localEpisode != null) {
+                        isOfflineMode = true
                         items =
                             repository.getLocalSeasonEpisodes(localEpisode.seasonId).ifEmpty {
                                 listOf(localEpisode)
                             }
                         localEpisode
                     } else {
+                        isOfflineMode = false
                         val episode = repository.getEpisode(itemId)
 
                         val episodes =
@@ -285,20 +292,24 @@ internal constructor(
                 is JellyxMovie,
                 is JellyxChannel -> null
                 is JellyxEpisode -> {
-                    if (currentItemIndex >= items.lastIndex) {
-                        null
-                    } else {
-                        val item = items[itemIndex]
-                        if (playerItems.firstOrNull { it.itemId == item.id } == null) {
-                            try {
-                                item.toPlayerItem(null, 0L)
-                            } catch (e: Exception) {
-                                Timber.e("Failed to retrieve next player item: $e")
-                                null
-                            }
+                    val item: JellyxItem? =
+                        if (currentItemIndex >= items.lastIndex) {
+                            val currentEpisode =
+                                (items.getOrNull(currentItemIndex) as? JellyxEpisode)
+                                    ?: (startItem as? JellyxEpisode)
+                            currentEpisode?.let { loadNextSeasonEpisodes(it) }
                         } else {
+                            items[itemIndex]
+                        }
+                    if (item != null && playerItems.firstOrNull { it.itemId == item.id } == null) {
+                        try {
+                            item.toPlayerItem(null, 0L)
+                        } catch (e: Exception) {
+                            Timber.e("Failed to retrieve next player item: $e")
                             null
                         }
+                    } else {
+                        null
                     }
                 }
                 else -> null
@@ -309,6 +320,53 @@ internal constructor(
         }
 
         return playerItem
+    }
+
+    private suspend fun loadNextSeasonEpisodes(currentEpisode: JellyxEpisode): JellyxEpisode? {
+        return try {
+            val nextSeasons =
+                repository
+                    .getSeasons(currentEpisode.seriesId, offline = isOfflineMode)
+                    .filter { season ->
+                        season.indexNumber > currentEpisode.parentIndexNumber &&
+                            season.indexNumber > 0
+                    }
+                    .sortedBy { it.indexNumber }
+            for (nextSeason in nextSeasons) {
+                val episodes =
+                    if (isOfflineMode) {
+                        repository.getLocalSeasonEpisodes(nextSeason.id).ifEmpty {
+                            repository.getEpisodes(
+                                seriesId = currentEpisode.seriesId,
+                                seasonId = nextSeason.id,
+                                fields = listOf(ItemFields.CHAPTERS, ItemFields.TRICKPLAY),
+                                offline = true,
+                            )
+                        }
+                    } else {
+                        repository.getEpisodes(
+                            seriesId = currentEpisode.seriesId,
+                            seasonId = nextSeason.id,
+                            fields = listOf(ItemFields.CHAPTERS, ItemFields.TRICKPLAY),
+                            offline = false,
+                        )
+                    }.filter { !it.missing }
+                if (episodes.isNotEmpty()) {
+                    val existingIds = items.mapTo(mutableSetOf()) { it.id }
+                    val newEpisodes = episodes.filter { it.id !in existingIds }
+                    if (newEpisodes.isNotEmpty()) {
+                        items = items + newEpisodes
+                        return newEpisodes.first()
+                    }
+                }
+            }
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to load next season episodes for series %s", currentEpisode.seriesId)
+            null
+        }
     }
 
     fun setCurrentMediaItemIndex(itemId: UUID) {

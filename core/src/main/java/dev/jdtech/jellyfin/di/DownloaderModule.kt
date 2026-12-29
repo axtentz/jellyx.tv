@@ -7,11 +7,13 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import dev.jdtech.jellyfin.database.ServerDatabaseDao
+import dev.jdtech.jellyfin.download.NextEpisodeAutoDownloader
 import dev.jdtech.jellyfin.repository.JellyfinRepository
 import dev.jdtech.jellyfin.settings.domain.AppPreferences
 import dev.jdtech.jellyfin.utils.DownloadTransferRegistry
 import dev.jdtech.jellyfin.utils.Downloader
 import dev.jdtech.jellyfin.utils.DownloaderImpl
+import dev.jdtech.jellyfin.utils.NextEpisodeAutoDownloaderImpl
 import javax.inject.Singleton
 
 @Module
@@ -34,6 +36,24 @@ object DownloaderModule {
             appPreferences,
             workManager,
             transferRegistry,
+        )
+    }
+
+    @Singleton
+    @Provides
+    fun provideNextEpisodeAutoDownloader(
+        application: Application,
+        jellyfinRepository: JellyfinRepository,
+        serverDatabase: ServerDatabaseDao,
+        downloader: Downloader,
+        appPreferences: AppPreferences,
+    ): NextEpisodeAutoDownloader {
+        return NextEpisodeAutoDownloaderImpl(
+            context = application,
+            repository = jellyfinRepository,
+            database = serverDatabase,
+            downloader = downloader,
+            appPreferences = appPreferences,
         )
     }
 }

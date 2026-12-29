@@ -21,8 +21,10 @@ import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import timber.log.Timber
@@ -123,13 +125,21 @@ constructor(
             )
 
             database.setSourcePath(sourceId, finalFile.path)
+            database.setSourceDownloadedAt(sourceId, System.currentTimeMillis())
 
             if (downloadId != -1L) {
-                transferRegistry.update(downloadId, DownloadManager.STATUS_SUCCESSFUL, 100)
+                transferRegistry.remove(downloadId)
             }
             Result.success()
         } catch (_: CancellationException) {
             pendingFile.delete()
+            finalFile.delete()
+            withContext(NonCancellable) {
+                runCatching {
+                    database.deleteMediaStreamsBySourceId(sourceId)
+                    database.deleteSource(sourceId)
+                }
+            }
             if (downloadId != -1L) {
                 transferRegistry.remove(downloadId)
             }
@@ -137,8 +147,13 @@ constructor(
         } catch (e: Exception) {
             Timber.e(e, "MediaDownloadWorker failed for source %s", sourceId)
             pendingFile.delete()
+            finalFile.delete()
+            runCatching {
+                database.deleteMediaStreamsBySourceId(sourceId)
+                database.deleteSource(sourceId)
+            }
             if (downloadId != -1L) {
-                transferRegistry.update(downloadId, DownloadManager.STATUS_FAILED, 0)
+                transferRegistry.remove(downloadId)
             }
             Result.failure()
         }

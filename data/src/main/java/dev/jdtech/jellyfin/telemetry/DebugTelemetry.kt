@@ -11,6 +11,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -83,9 +84,13 @@ object DebugTelemetry {
     private const val KEY_FALLBACK_DEVICE_ID = "fallback_device_id"
     private const val PENDING_CRASH_REL_PATH = "telemetry/pending-crash.json"
     private const val CRASH_SEND_TIMEOUT_MS = 2_500L
+    internal const val SEEK_ANOMALY_THROTTLE_MS = 60_000L
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val installed = AtomicBoolean(false)
+    internal val authenticatedSessionPingSent = AtomicBoolean(false)
+    internal val lastSeekAnomalyTimesMs = ConcurrentHashMap<String, Long>()
+    @Volatile internal var clockNowMs: () -> Long = { System.currentTimeMillis() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val ringBuffer = SanitizedRingLogBuffer(capacity = 150)
 
@@ -154,10 +159,41 @@ object DebugTelemetry {
         }
     }
 
-    internal suspend fun sendSessionStartPing(cfg: DebugTelemetryConfig) {
+    fun notifyUserAuthenticated() {
+        val cfg = config ?: return
         if (!cfg.enabled) return
-        runCatching {
-            val username = resolveUsernameSafe()
+        if (authenticatedSessionPingSent.get()) return
+        scope.launch {
+            sendAuthenticatedSessionStartIfNeeded(cfg)
+        }
+    }
+
+    internal suspend fun sendAuthenticatedSessionStartIfNeeded(
+        cfg: DebugTelemetryConfig
+    ): ManualReportResult? {
+        if (!cfg.enabled) return null
+        if (authenticatedSessionPingSent.get()) return null
+        val username = resolveUsernameSafe()
+        if (username.isNullOrBlank() || username.equals("unknown", ignoreCase = true)) {
+            return null
+        }
+        if (!authenticatedSessionPingSent.compareAndSet(false, true)) {
+            return null
+        }
+        val result = sendSessionStartPing(cfg, resolvedUsername = username)
+        if (result !is ManualReportResult.Sent && result !is ManualReportResult.IgnoredByAllowlist) {
+            authenticatedSessionPingSent.set(false)
+        }
+        return result
+    }
+
+    internal suspend fun sendSessionStartPing(
+        cfg: DebugTelemetryConfig,
+        resolvedUsername: String? = null,
+    ): ManualReportResult? {
+        if (!cfg.enabled) return null
+        return runCatching {
+            val username = resolvedUsername ?: resolveUsernameSafe()
             val payload =
                 buildEventPayloadJson(
                     config = cfg,
@@ -173,8 +209,17 @@ object DebugTelemetry {
                         ),
                     stacktrace = null,
                 )
-            postEvent(cfg, payload)
-        }
+            postEvent(cfg, payload).also { result ->
+                if (
+                    !username.isNullOrBlank() &&
+                        !username.equals("unknown", ignoreCase = true) &&
+                        (result is ManualReportResult.Sent ||
+                            result is ManualReportResult.IgnoredByAllowlist)
+                ) {
+                    authenticatedSessionPingSent.set(true)
+                }
+            }
+        }.getOrNull()
     }
 
     fun reportPlaybackError(
@@ -232,6 +277,75 @@ object DebugTelemetry {
                 )
             postEvent(cfg, payload)
         }
+    }
+
+    fun reportSeekAnomaly(
+        playback: TelemetryPlaybackContext?,
+        domain: String,
+        requestedMs: Long,
+        actualMs: Long,
+        isSeekable: Boolean,
+        reason: String,
+    ) {
+        val cfg = config ?: return
+        if (!cfg.enabled) return
+        val throttleKey = "${playback?.itemId.orEmpty()}|$domain|$reason"
+        if (!shouldEmitSeekAnomaly(throttleKey)) return
+        scope.launch {
+            sendSeekAnomalyEvent(
+                cfg = cfg,
+                playback = playback,
+                domain = domain,
+                requestedMs = requestedMs,
+                actualMs = actualMs,
+                isSeekable = isSeekable,
+                reason = reason,
+            )
+        }
+    }
+
+    internal fun shouldEmitSeekAnomaly(key: String, nowMs: Long = clockNowMs()): Boolean {
+        val last = lastSeekAnomalyTimesMs[key]
+        if (last != null && nowMs - last < SEEK_ANOMALY_THROTTLE_MS) {
+            return false
+        }
+        lastSeekAnomalyTimesMs[key] = nowMs
+        return true
+    }
+
+    internal suspend fun sendSeekAnomalyEvent(
+        cfg: DebugTelemetryConfig,
+        playback: TelemetryPlaybackContext?,
+        domain: String,
+        requestedMs: Long,
+        actualMs: Long,
+        isSeekable: Boolean,
+        reason: String,
+    ): ManualReportResult? {
+        if (!cfg.enabled) return null
+        return runCatching {
+            val username = resolveUsernameSafe()
+            val payload =
+                buildEventPayloadJson(
+                    config = cfg,
+                    deviceId = deviceId,
+                    username = username,
+                    severity = "WARN",
+                    eventType = "seek_anomaly",
+                    playback = playback,
+                    error =
+                        TelemetryErrorContext(
+                            code = "SEEK_ANOMALY",
+                            message =
+                                "Seek anomaly ($reason): requested=${requestedMs}ms actual=${actualMs}ms seekable=$isSeekable",
+                            domain = domain,
+                            isFatal = false,
+                        ),
+                    clientLogs = ringBuffer.snapshot(),
+                    stacktrace = null,
+                )
+            postEvent(cfg, payload)
+        }.getOrNull()
     }
 
     fun reportPlaybackTimeout(

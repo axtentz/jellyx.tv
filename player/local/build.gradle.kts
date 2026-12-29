@@ -1,3 +1,5 @@
+import org.gradle.jvm.toolchain.JavaLanguageVersion
+
 plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.parcelize)
@@ -20,6 +22,17 @@ android {
     }
 
     testOptions { unitTests.isReturnDefaultValues = true }
+}
+
+tasks.withType<Test>().configureEach {
+    if (JavaVersion.current().isCompatibleWith(JavaVersion.VERSION_21)) {
+        javaLauncher.set(
+            javaToolchains.launcherFor {
+                languageVersion.set(JavaLanguageVersion.of(JavaVersion.current().majorVersion))
+            }
+        )
+        systemProperty("net.bytebuddy.experimental", "true")
+    }
 }
 
 dependencies {

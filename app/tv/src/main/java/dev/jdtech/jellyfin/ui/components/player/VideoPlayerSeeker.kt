@@ -24,6 +24,7 @@ import androidx.tv.material3.IconButton
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.jdtech.jellyfin.core.R as CoreR
+import dev.jdtech.jellyfin.player.core.domain.models.PlayerChapter
 import dev.jdtech.jellyfin.presentation.theme.JellyxTheme
 import dev.jdtech.jellyfin.presentation.theme.spacings
 import kotlin.time.Duration
@@ -38,8 +39,11 @@ fun VideoPlayerSeeker(
     onSeek: (Float) -> Unit,
     contentProgress: Duration,
     contentDuration: Duration,
+    isSeekable: Boolean = true,
+    chapters: List<PlayerChapter> = emptyList(),
 ) {
     val durationMs = contentDuration.inWholeMilliseconds.coerceAtLeast(0L)
+    val canSeek = isSeekable && durationMs > 0L
     val safeDuration = durationMs.milliseconds
     val safeProgress =
         if (durationMs > 0L) {
@@ -109,9 +113,15 @@ fun VideoPlayerSeeker(
             Spacer(modifier = Modifier.height(MaterialTheme.spacings.small))
             VideoPlayerSeekBar(
                 progress = safeProgress,
-                onSeek = onSeek,
+                onSeek = { fraction ->
+                    if (canSeek) {
+                        onSeek(fraction)
+                    }
+                },
                 state = state,
                 durationMs = durationMs,
+                isSeekable = canSeek,
+                chapters = chapters,
                 onPlayPauseToggle = { onPlayPauseToggle(!isPlaying) },
                 onScrubbingChanged = { isScrubbing, preview ->
                     scrubPreviewProgress = if (isScrubbing) preview else null

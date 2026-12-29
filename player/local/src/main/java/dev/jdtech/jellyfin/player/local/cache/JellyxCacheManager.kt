@@ -6,12 +6,14 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.AesCipherDataSink
 import androidx.media3.datasource.AesCipherDataSource
 import androidx.media3.datasource.DataSink
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.TransferListener
@@ -23,8 +25,11 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.jdtech.jellyfin.cache.MediaCacheEvictionBus
 import dev.jdtech.jellyfin.cache.MediaCacheEvictionListener
 import java.io.File
+import java.io.IOException
 import java.security.SecureRandom
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
@@ -132,9 +137,11 @@ constructor(
     }
 
     fun buildCacheDataSourceFactory(upstreamFactory: DataSource.Factory): DataSource.Factory {
+        val rangeBypassedUrls = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
         return DataSource.Factory {
             LiveTvBypassDataSource(
                 directSource = upstreamFactory.createDataSource(),
+                rangeBypassedUrls = rangeBypassedUrls,
                 cachedSourceFactory = {
                     val activeCache =
                         if (shouldUseDiskCache()) getOrCreateSimpleCacheSafely() else null
@@ -301,6 +308,7 @@ constructor(
 
     private class LiveTvBypassDataSource(
         private val directSource: DataSource,
+        private val rangeBypassedUrls: MutableSet<String> = mutableSetOf(),
         private val cachedSourceFactory: () -> DataSource?,
     ) : DataSource {
         private var activeSource: DataSource? = null
@@ -328,7 +336,8 @@ constructor(
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val url = dataSpec.uri.toString().lowercase()
+            val rawUrl = dataSpec.uri.toString()
+            val url = rawUrl.lowercase()
             val isLiveStream =
                 url.contains(".m3u8") ||
                     url.contains(".ts") ||
@@ -341,14 +350,47 @@ constructor(
             val scheme = dataSpec.uri.scheme?.lowercase()
             val isLocalFile =
                 scheme == null || scheme == "file" || scheme == "content" || url.startsWith("/")
+            val bypassForRangeError = rawUrl in rangeBypassedUrls
             val chosen =
-                if (isLiveStream || isLocalFile) {
+                if (isLiveStream || isLocalFile || bypassForRangeError) {
                     directSource
                 } else {
                     getOrCreateCachedSource() ?: directSource
                 }
             activeSource = chosen
-            return chosen.open(dataSpec)
+            return try {
+                chosen.open(dataSpec)
+            } catch (e: IOException) {
+                if (chosen !== directSource && isReadPositionOutOfRange(e)) {
+                    Timber.w(
+                        e,
+                        "CacheDataSource returned ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE at pos=%d; bypassing cache to directSource",
+                        dataSpec.position,
+                    )
+                    rangeBypassedUrls.add(rawUrl)
+                    runCatching { chosen.close() }
+                    activeSource = directSource
+                    directSource.open(dataSpec)
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        private fun isReadPositionOutOfRange(error: Throwable?): Boolean {
+            var current: Throwable? = error
+            var depth = 0
+            while (current != null && depth < 8) {
+                if (
+                    current is DataSourceException &&
+                        current.reason == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+                ) {
+                    return true
+                }
+                current = current.cause
+                depth++
+            }
+            return false
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {

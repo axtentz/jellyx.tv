@@ -29,6 +29,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
+import dev.jdtech.jellyfin.player.core.domain.models.PlayerChapter
 import dev.jdtech.jellyfin.presentation.theme.JellyxTheme
 import dev.jdtech.jellyfin.utils.TvSeekKeyHelper
 import kotlinx.coroutines.delay
@@ -40,9 +41,12 @@ fun VideoPlayerSeekBar(
     onSeek: (seekProgress: Float) -> Unit,
     state: VideoPlayerState,
     durationMs: Long = 0L,
+    isSeekable: Boolean = true,
+    chapters: List<PlayerChapter> = emptyList(),
     onPlayPauseToggle: () -> Unit = {},
     onScrubbingChanged: (isScrubbing: Boolean, previewProgress: Float?) -> Unit = { _, _ -> },
 ) {
+    val canSeek = isSeekable && durationMs > 0L
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
     var isScrubbing by remember { mutableStateOf(false) }
@@ -51,10 +55,10 @@ fun VideoPlayerSeekBar(
     val color by
         rememberUpdatedState(
             newValue =
-                if (isFocused || isScrubbing) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurface
+                when {
+                    !canSeek -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                    isFocused || isScrubbing -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurface
                 }
         )
     val animatedHeight by
@@ -67,6 +71,13 @@ fun VideoPlayerSeekBar(
         }
     }
 
+    LaunchedEffect(canSeek) {
+        if (!canSeek && isScrubbing) {
+            isScrubbing = false
+            onScrubbingChanged(false, null)
+        }
+    }
+
     LaunchedEffect(isScrubbing, seekProgress) {
         onScrubbingChanged(isScrubbing, if (isScrubbing) seekProgress else null)
     }
@@ -74,7 +85,9 @@ fun VideoPlayerSeekBar(
     LaunchedEffect(scrubCommitTrigger) {
         if (scrubCommitTrigger > 0L && isScrubbing) {
             delay(650L)
-            onSeek(seekProgress)
+            if (canSeek) {
+                onSeek(seekProgress)
+            }
             isScrubbing = false
             onScrubbingChanged(false, null)
             state.showControls()
@@ -95,7 +108,7 @@ fun VideoPlayerSeekBar(
                                 KeyEvent.KEYCODE_DPAD_LEFT,
                                 KeyEvent.KEYCODE_SYSTEM_NAVIGATION_LEFT,
                                 KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                                    if (durationMs <= 0L) return@onPreviewKeyEvent false
+                                    if (!canSeek) return@onPreviewKeyEvent false
                                     if (!isScrubbing) {
                                         seekProgress = progress.coerceIn(0f, 1f)
                                     }
@@ -114,7 +127,7 @@ fun VideoPlayerSeekBar(
                                 KeyEvent.KEYCODE_DPAD_RIGHT,
                                 KeyEvent.KEYCODE_SYSTEM_NAVIGATION_RIGHT,
                                 KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                                    if (durationMs <= 0L) return@onPreviewKeyEvent false
+                                    if (!canSeek) return@onPreviewKeyEvent false
                                     if (!isScrubbing) {
                                         seekProgress = progress.coerceIn(0f, 1f)
                                     }
@@ -134,7 +147,9 @@ fun VideoPlayerSeekBar(
                                 KeyEvent.KEYCODE_ENTER,
                                 KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                                     if (isScrubbing) {
-                                        onSeek(seekProgress)
+                                        if (canSeek) {
+                                            onSeek(seekProgress)
+                                        }
                                         isScrubbing = false
                                         onScrubbingChanged(false, null)
                                         state.showControls()
@@ -156,7 +171,9 @@ fun VideoPlayerSeekBar(
                                 }
                                 KeyEvent.KEYCODE_DPAD_UP -> {
                                     if (isScrubbing) {
-                                        onSeek(seekProgress)
+                                        if (canSeek) {
+                                            onSeek(seekProgress)
+                                        }
                                         isScrubbing = false
                                         onScrubbingChanged(false, null)
                                         state.showControls()
@@ -201,8 +218,26 @@ fun VideoPlayerSeekBar(
             strokeWidth = size.height.div(2),
             cap = StrokeCap.Round,
         )
+        if (durationMs > 0L && chapters.isNotEmpty()) {
+            val markerHalfHeight = size.height.div(2.8f)
+            val markerStrokeWidth = 2.dp.toPx()
+            chapters.forEach { chapter ->
+                val chapterPosMs = chapter.startPosition
+                if (chapterPosMs in 1L until durationMs) {
+                    val fraction = (chapterPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                    val x = size.width * fraction
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.85f),
+                        start = Offset(x = x, y = yOffset - markerHalfHeight),
+                        end = Offset(x = x, y = yOffset + markerHalfHeight),
+                        strokeWidth = markerStrokeWidth,
+                        cap = StrokeCap.Round,
+                    )
+                }
+            }
+        }
         drawCircle(
-            color = Color.White,
+            color = if (canSeek) Color.White else Color.White.copy(alpha = 0.5f),
             radius = size.height.div(if (isFocused) 1.5f else 2f),
             center = Offset(x = size.width.times(displayedProgress), y = yOffset),
         )

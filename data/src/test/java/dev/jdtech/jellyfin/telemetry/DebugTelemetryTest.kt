@@ -39,6 +39,9 @@ class DebugTelemetryTest {
         DebugTelemetry.circuitBreaker = TelemetryCircuitBreaker()
         DebugTelemetry.usernameProvider = null
         DebugTelemetry.lastKnownUsername = null
+        DebugTelemetry.authenticatedSessionPingSent.set(false)
+        DebugTelemetry.lastSeekAnomalyTimesMs.clear()
+        DebugTelemetry.clockNowMs = { System.currentTimeMillis() }
     }
 
     private fun testConfig() =
@@ -393,6 +396,123 @@ class DebugTelemetryTest {
 
         DebugTelemetry.sendSessionStartPing(cfg)
         assertEquals("axel", DebugTelemetry.lastKnownUsername)
+        assertFalse(DebugTelemetry.authenticatedSessionPingSent.get())
+    }
+
+    @Test
+    fun `sendAuthenticatedSessionStartIfNeeded skips unknown and sends once after real login`() = runTest {
+        val cfg = testConfig()
+        DebugTelemetry.config = cfg
+        DebugTelemetry.circuitBreaker = TelemetryCircuitBreaker()
+        var currentUser: String? = null
+        DebugTelemetry.usernameProvider = { currentUser }
+
+        val capturedRequests = mutableListOf<Request>()
+        val jsonMedia = "application/json; charset=utf-8".toMediaType()
+        val client = mockk<OkHttpClient>()
+        every { client.newCall(any()) } answers {
+            val req = firstArg<Request>()
+            capturedRequests.add(req)
+            val call = mockk<Call>()
+            every { call.execute() } answers {
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(202)
+                    .message("HTTP 202")
+                    .body("""{"status":"accepted"}""".toResponseBody(jsonMedia))
+                    .build()
+            }
+            call
+        }
+        DebugTelemetry.httpClient = client
+
+        // null / blank / "unknown" must not send
+        assertNull(DebugTelemetry.sendAuthenticatedSessionStartIfNeeded(cfg))
+        currentUser = "   "
+        assertNull(DebugTelemetry.sendAuthenticatedSessionStartIfNeeded(cfg))
+        currentUser = "unknown"
+        assertNull(DebugTelemetry.sendAuthenticatedSessionStartIfNeeded(cfg))
+        assertEquals(0, capturedRequests.size)
+        assertFalse(DebugTelemetry.authenticatedSessionPingSent.get())
+
+        // Real username sends once
+        currentUser = "axel"
+        assertEquals(ManualReportResult.Sent, DebugTelemetry.sendAuthenticatedSessionStartIfNeeded(cfg))
+        assertEquals(1, capturedRequests.size)
+        assertTrue(DebugTelemetry.authenticatedSessionPingSent.get())
+
+        val buffer = Buffer()
+        capturedRequests.single().body!!.writeTo(buffer)
+        val payload = Json.parseToJsonElement(buffer.readUtf8()).jsonObject
+        assertEquals("debug_session_start", payload["event_type"]!!.jsonPrimitive.content)
+        assertEquals("axel", payload["user"]!!.jsonObject["username"]!!.jsonPrimitive.content)
+
+        // Subsequent call must be a no-op
+        assertNull(DebugTelemetry.sendAuthenticatedSessionStartIfNeeded(cfg))
+        assertEquals(1, capturedRequests.size)
+    }
+
+    @Test
+    fun `shouldEmitSeekAnomaly throttles per key within 60s and sendSeekAnomalyEvent sends WARN payload`() = runTest {
+        val cfg = testConfig()
+        DebugTelemetry.config = cfg
+        DebugTelemetry.circuitBreaker = TelemetryCircuitBreaker()
+        DebugTelemetry.usernameProvider = { "axel" }
+
+        var now = 100_000L
+        DebugTelemetry.clockNowMs = { now }
+        assertTrue(DebugTelemetry.shouldEmitSeekAnomaly("item-1|libmpv|RESET_TO_ZERO"))
+        now += 30_000L
+        assertFalse(DebugTelemetry.shouldEmitSeekAnomaly("item-1|libmpv|RESET_TO_ZERO"))
+        assertTrue(DebugTelemetry.shouldEmitSeekAnomaly("item-1|exoplayer|OUT_OF_RANGE"))
+        now += 30_000L
+        assertTrue(DebugTelemetry.shouldEmitSeekAnomaly("item-1|libmpv|RESET_TO_ZERO"))
+
+        val capturedRequests = mutableListOf<Request>()
+        val jsonMedia = "application/json; charset=utf-8".toMediaType()
+        val client = mockk<OkHttpClient>()
+        every { client.newCall(any()) } answers {
+            val req = firstArg<Request>()
+            capturedRequests.add(req)
+            val call = mockk<Call>()
+            every { call.execute() } answers {
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(202)
+                    .message("HTTP 202")
+                    .body("""{"status":"accepted"}""".toResponseBody(jsonMedia))
+                    .build()
+            }
+            call
+        }
+        DebugTelemetry.httpClient = client
+
+        val result =
+            DebugTelemetry.sendSeekAnomalyEvent(
+                cfg = cfg,
+                playback = TelemetryPlaybackContext(itemId = "item-1", itemName = "Movie"),
+                domain = "libmpv",
+                requestedMs = 120_000L,
+                actualMs = 0L,
+                isSeekable = false,
+                reason = "UNSEEKABLE",
+            )
+        assertEquals(ManualReportResult.Sent, result)
+        assertEquals(1, capturedRequests.size)
+        val buffer = Buffer()
+        capturedRequests.single().body!!.writeTo(buffer)
+        val payload = Json.parseToJsonElement(buffer.readUtf8()).jsonObject
+        assertEquals("WARN", payload["severity"]!!.jsonPrimitive.content)
+        assertEquals("seek_anomaly", payload["event_type"]!!.jsonPrimitive.content)
+        assertEquals("SEEK_ANOMALY", payload["error"]!!.jsonObject["code"]!!.jsonPrimitive.content)
+        assertEquals("libmpv", payload["error"]!!.jsonObject["domain"]!!.jsonPrimitive.content)
+        assertTrue(
+            payload["error"]!!.jsonObject["message"]!!.jsonPrimitive.content.contains(
+                "requested=120000ms actual=0ms seekable=false"
+            )
+        )
     }
 }
 

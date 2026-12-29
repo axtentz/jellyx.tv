@@ -359,19 +359,19 @@ class JellyfinRepositoryOfflineImpl(
             val userId = resolveUserIdOrNull() ?: return@withContext
             when {
                 playedPercentage < 10 -> {
-                    database.setPlaybackPositionTicks(itemId, userId, 0)
-                    database.setPlayed(userId, itemId, false)
+                    database.upsertPlaybackPositionTicks(itemId, userId, 0)
+                    database.upsertPlayed(userId, itemId, false)
                 }
                 playedPercentage > 90 -> {
-                    database.setPlaybackPositionTicks(itemId, userId, 0)
-                    database.setPlayed(userId, itemId, true)
+                    database.upsertPlaybackPositionTicks(itemId, userId, 0)
+                    database.upsertPlayed(userId, itemId, true)
                 }
                 else -> {
-                    database.setPlaybackPositionTicks(itemId, userId, positionTicks)
-                    database.setPlayed(userId, itemId, false)
+                    database.upsertPlaybackPositionTicks(itemId, userId, positionTicks)
+                    database.upsertPlayed(userId, itemId, false)
                 }
             }
-            database.setUserDataToBeSynced(userId, itemId, true)
+            database.upsertUserDataToBeSynced(userId, itemId, true)
         }
     }
 
@@ -382,41 +382,41 @@ class JellyfinRepositoryOfflineImpl(
     ) {
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
-            database.setPlaybackPositionTicks(itemId, userId, positionTicks)
-            database.setUserDataToBeSynced(userId, itemId, true)
+            database.upsertPlaybackPositionTicks(itemId, userId, positionTicks)
+            database.upsertUserDataToBeSynced(userId, itemId, true)
         }
     }
 
     override suspend fun markAsFavorite(itemId: UUID) {
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
-            database.setFavorite(userId, itemId, true)
-            database.setUserDataToBeSynced(userId, itemId, true)
+            database.upsertFavorite(userId, itemId, true)
+            database.upsertUserDataToBeSynced(userId, itemId, true)
         }
     }
 
     override suspend fun unmarkAsFavorite(itemId: UUID) {
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
-            database.setFavorite(userId, itemId, false)
-            database.setUserDataToBeSynced(userId, itemId, true)
+            database.upsertFavorite(userId, itemId, false)
+            database.upsertUserDataToBeSynced(userId, itemId, true)
         }
     }
 
     override suspend fun markAsPlayed(itemId: UUID) {
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
-            database.setPlayed(userId, itemId, true)
-            database.setPlaybackPositionTicks(itemId, userId, 0)
-            database.setUserDataToBeSynced(userId, itemId, true)
+            database.upsertPlayed(userId, itemId, true)
+            database.upsertPlaybackPositionTicks(itemId, userId, 0)
+            database.upsertUserDataToBeSynced(userId, itemId, true)
         }
     }
 
     override suspend fun markAsUnplayed(itemId: UUID) {
         withContext(Dispatchers.IO) {
             val userId = resolveUserIdOrNull() ?: return@withContext
-            database.setPlayed(userId, itemId, false)
-            database.setUserDataToBeSynced(userId, itemId, true)
+            database.upsertPlayed(userId, itemId, false)
+            database.upsertUserDataToBeSynced(userId, itemId, true)
         }
     }
 

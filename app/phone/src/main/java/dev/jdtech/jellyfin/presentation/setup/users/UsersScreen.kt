@@ -43,6 +43,7 @@ import dev.jdtech.jellyfin.setup.presentation.users.UsersAction
 import dev.jdtech.jellyfin.setup.presentation.users.UsersEvent
 import dev.jdtech.jellyfin.setup.presentation.users.UsersState
 import dev.jdtech.jellyfin.setup.presentation.users.UsersViewModel
+import dev.jdtech.jellyfin.telemetry.DebugTelemetry
 import dev.jdtech.jellyfin.utils.ObserveAsEvents
 import java.util.UUID
 
@@ -62,7 +63,10 @@ fun UsersScreen(
 
     ObserveAsEvents(viewModel.events) { event ->
         when (event) {
-            is UsersEvent.NavigateToHome -> navigateToHome()
+            is UsersEvent.NavigateToHome -> {
+                DebugTelemetry.notifyUserAuthenticated()
+                navigateToHome()
+            }
         }
     }
 
